@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">回声账单</string>
+    <string name="accessibility_service_desc">仅在微信、支付宝与云闪付支付完成页面自动识别账单金额与商户并记账（优先直接读取支付结果，必要时内存本地 OCR 识别，不保存相册截图，不读取聊天隐私）。</string>
+</resources>

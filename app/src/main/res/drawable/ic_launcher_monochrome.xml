@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Fanned back cards emerging up-left -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,53 L46,35 Q48.2,32 51.4,34.1 L73,48.5"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M33,54 L39.5,41.5 Q41.2,38.4 44.6,39.8 L70.5,50.5"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Cardholder front pocket with centered U-shaped thumb notch -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M32,54 L45.5,54 C46.8,54 47.6,55 48.2,56.3 C49.3,58.8 51.5,60.3 54,60.3 C56.5,60.3 58.7,58.8 59.8,56.3 C60.4,55 61.2,54 62.5,54 L76,54 Q79.5,54 79.5,57.5 L79.5,71.5 Q79.5,75.5 75.5,75.5 L32.5,75.5 Q28.5,75.5 28.5,71.5 L28.5,57.5 Q28.5,54 32,54 Z" />
+</vector>
