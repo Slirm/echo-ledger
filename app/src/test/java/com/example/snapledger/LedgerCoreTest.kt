@@ -1484,7 +1484,7 @@ class LedgerCoreTest {
             账单分类  餐饮美食  >
         """.trimIndent()
 
-        // Screenshot OCR path extracts "美团 · 爷爷不泡茶" (branch parentheses stripped)
+        // Screenshot OCR path extracts clean store title "爷爷不泡茶" (platform shown as tag below)
         val shotBill = LocalRegexParser.parseFallbackDraft(
             text = alipayMeituanDetailOcr,
             source = BillSource.SCREENSHOT,
@@ -1492,7 +1492,8 @@ class LedgerCoreTest {
             occurredAt = livePaidAt + 1_200_000L,
             ruleLookup = { null }
         )!!
-        assertEquals("美团 · 爷爷不泡茶", shotBill.merchant)
+        assertEquals("爷爷不泡茶", shotBill.merchant)
+        assertEquals("美团", LocalRegexParser.detectOrderPlatform(shotBill))
         assertEquals("", shotBill.summary)
         assertEquals(1100L, shotBill.amountCent)
         assertEquals("餐饮", shotBill.category)
@@ -1503,7 +1504,8 @@ class LedgerCoreTest {
             recentCandidates = listOf(liveBill.copy(id = 401L, category = "购物"))
         )!!
         assertEquals(401L, mergedFromShot.id)
-        assertEquals("美团 · 爷爷不泡茶", mergedFromShot.merchant)
+        assertEquals("爷爷不泡茶", mergedFromShot.merchant)
+        assertEquals("美团", LocalRegexParser.detectOrderPlatform(mergedFromShot))
         assertEquals("", mergedFromShot.summary)
         assertEquals("餐饮", mergedFromShot.category)
 
@@ -1528,7 +1530,8 @@ class LedgerCoreTest {
             occurredAt = livePaidAt + 86_400_000L, // Viewed the next day!
             ruleLookup = { null }
         )!!
-        assertEquals("美团 · 爷爷不泡茶", detailBill.merchant)
+        assertEquals("爷爷不泡茶", detailBill.merchant)
+        assertEquals("美团", LocalRegexParser.detectOrderPlatform(detailBill))
         assertEquals("餐饮", detailBill.category)
 
         // Silent enrichment matches the existing live bill even when opened days later (uses detail payment timestamp)
@@ -1537,21 +1540,22 @@ class LedgerCoreTest {
         assertNotNull(target)
         assertEquals(501L, target!!.id)
         val enriched = BillDeduplicator.buildEnrichedBill(target, detailBill)
-        assertEquals("美团 · 爷爷不泡茶", enriched.merchant)
+        assertEquals("爷爷不泡茶", enriched.merchant)
+        assertEquals("美团", LocalRegexParser.detectOrderPlatform(enriched))
         assertEquals("餐饮", enriched.category)
         assertTrue(enriched.rawText.contains("2026122623001435531409364560"))
 
-        // Also upgrades platform-only "美团" -> "美团 · 爷爷不泡茶"
+        // Also upgrades platform-only "美团" -> "爷爷不泡茶"
         val existingPlatformOnly = liveBill.copy(id = 502L, merchant = "美团", category = "餐饮")
         val target2 = BillDeduplicator.selectEnrichableTarget(detailBill, listOf(existingPlatformOnly))
         assertNotNull(target2)
-        assertEquals("美团 · 爷爷不泡茶", BillDeduplicator.buildEnrichedBill(target2!!, detailBill).merchant)
+        assertEquals("爷爷不泡茶", BillDeduplicator.buildEnrichedBill(target2!!, detailBill).merchant)
 
         // Safety locks:
         // (a) No existing bill -> returns null (never inserts)
         assertNull(BillDeduplicator.selectEnrichableTarget(detailBill, emptyList()))
         // (b) Existing bill already has concrete merchant -> never overwrites
-        val alreadyConcrete = existingGeneric.copy(id = 503L, merchant = "美团 · 爷爷不泡茶")
+        val alreadyConcrete = existingGeneric.copy(id = 503L, merchant = "爷爷不泡茶")
         assertNull(BillDeduplicator.selectEnrichableTarget(detailBill, listOf(alreadyConcrete)))
         // (c) Manual bill -> never overwrites user's manual note
         val manualBill = existingGeneric.copy(id = 504L, source = BillSource.MANUAL, merchant = "美团")
@@ -1596,7 +1600,8 @@ class LedgerCoreTest {
             occurredAt = livePaidAt,
             ruleLookup = { null }
         )!!
-        assertEquals("饿了么 · 瑞幸咖啡", eleParsed.merchant)
+        assertEquals("瑞幸咖啡", eleParsed.merchant)
+        assertEquals("饿了么", LocalRegexParser.detectOrderPlatform(eleParsed))
 
         // (g) Collapsed Alipay detail screen WITHOUT 订单号 and WITHOUT 收款方全称 still enriches cleanly
         val collapsedMinimalDetail = """
@@ -1614,7 +1619,8 @@ class LedgerCoreTest {
             occurredAt = livePaidAt + 7_200_000L,
             ruleLookup = { null }
         )!!
-        assertEquals("美团 · 爷爷不泡茶", minimalParsed.merchant)
+        assertEquals("爷爷不泡茶", minimalParsed.merchant)
+        assertEquals("美团", LocalRegexParser.detectOrderPlatform(minimalParsed))
         assertEquals("", minimalParsed.summary)
         val minimalTarget = BillDeduplicator.selectEnrichableTarget(minimalParsed, listOf(existingGeneric))
         assertNotNull(minimalTarget)
@@ -1675,5 +1681,215 @@ class LedgerCoreTest {
         val capped = computeHomeMonthRange(java.time.YearMonth.of(1970, 1), current)
         assertEquals(current.minusMonths(120), capped.first())
         assertEquals(current, capped.last())
+    }
+
+    @Test
+    fun pollutedTrailingAmountIsCleanedAndUpgradableByBothDetailAndScreenshot() {
+        // 1. Live payment success screen with "商户  ¥ 金额" on the same row must strip trailing amount
+        val liveMeituanText = """
+            支付成功
+            美团  ¥ 27.39
+            付款方式  花呗
+            完成
+        """.trimIndent()
+        val liveParsed = LiveScreenBillParser.parseLiveScreenBill(
+            text = liveMeituanText,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = 1_798_279_613_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(liveParsed)
+        assertEquals("美团", liveParsed!!.merchant)
+        assertEquals(2739L, liveParsed.amountCent)
+
+        val liveMcdText = """
+            支付成功
+            麦当劳  ¥ 14.90
+            付款方式  花呗
+            完成
+        """.trimIndent()
+        val liveMcd = LiveScreenBillParser.parseLiveScreenBill(
+            text = liveMcdText,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = 1_798_110_240_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(liveMcd)
+        assertEquals("麦当劳", liveMcd!!.merchant)
+
+        // Never mistake "实付 ¥27.39" / "支出 ¥18.00" / "支付成功 ¥11.00" as merchant titles
+        assertNull(LocalRegexParser.cleanCandidateTitle("实付 ¥27.39", null))
+        assertNull(LocalRegexParser.cleanCandidateTitle("支出 ¥18.00", null))
+        assertNull(LocalRegexParser.cleanCandidateTitle("支付成功 ¥11.00", null))
+
+        // 2. Real 27.39 Alipay detail screenshot with 3-line wrapped 商品说明 ("-美团Ap\np-2612...\n7")
+        val wrappedScreenshotOcr = """
+            账单详情 全部账单
+            美团
+            -27.39
+            交易成功
+            支付时间 2026-12-26 18:06:53
+            付款方式 花呗 >
+            商品说明 椒美丽·麻辣香锅（萝岗万达店）-美团Ap
+            p-2612261110030000130272056359730
+            7
+            支付奖励 立即领取3积分
+            收款方全称 北京三快在线科技有限公司
+            更多
+        """.trimIndent()
+        val screenshotDraft = LocalRegexParser.parseFallbackDraft(
+            text = wrappedScreenshotOcr,
+            source = BillSource.SCREENSHOT,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = 1_798_279_760_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(screenshotDraft)
+        assertEquals("椒美丽·麻辣香锅", screenshotDraft!!.merchant)
+        assertEquals("美团", LocalRegexParser.detectOrderPlatform(screenshotDraft))
+        assertEquals("", screenshotDraft.summary)
+        assertEquals(2739L, screenshotDraft.amountCent)
+
+        // Mid-word wrap ("-美\n团App-...") also reconstructs cleanly
+        val midWordWrapDetail = """
+            账单详情 全部账单
+            美团
+            -27.39
+            交易成功
+            支付时间 2026-12-26 18:06:53
+            付款方式 花呗
+            商品说明 椒美丽·麻辣香锅（萝岗万达店）-美
+            团App-26122611100300001302720563597307
+            支付奖励 立即领取3积分
+        """.trimIndent()
+        val midWordParsed = LiveScreenBillParser.parseAccessibilityBillDetail(
+            text = midWordWrapDetail,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = 1_798_279_800_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(midWordParsed)
+        assertEquals("椒美丽·麻辣香锅", midWordParsed!!.merchant)
+        assertEquals("美团", LocalRegexParser.detectOrderPlatform(midWordParsed))
+        assertEquals("", midWordParsed.summary)
+
+        // 3. Historical polluted DB record ("美团  ¥ 27.39") must be recognized as specificity=1
+        //    so BOTH silent detail enrichment AND screenshot merge upgrade it
+        assertEquals(1, BillDeduplicator.merchantSpecificity("美团  ¥ 27.39", "支付宝"))
+        val pollutedExisting = Bill(
+            id = 801L,
+            type = BillType.EXPENSE,
+            amountCent = 2739L,
+            merchant = "美团  ¥ 27.39",
+            summary = "支付成功页自动识别",
+            category = "餐饮",
+            payMethod = "支付宝",
+            source = BillSource.ACCESSIBILITY,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = midWordParsed.occurredAt - 4_000L,
+            rawText = liveMeituanText,
+            isDraft = false
+        )
+
+        val enrichTarget = BillDeduplicator.selectEnrichableTarget(midWordParsed, listOf(pollutedExisting))
+        assertNotNull(enrichTarget)
+        assertEquals(801L, enrichTarget!!.id)
+        val enriched = BillDeduplicator.buildEnrichedBill(enrichTarget, midWordParsed)
+        assertEquals("椒美丽·麻辣香锅", enriched.merchant)
+        assertEquals("美团", LocalRegexParser.detectOrderPlatform(enriched))
+        assertEquals("", enriched.summary)
+
+        val screenshotMerged = BillDeduplicator.mergeIfDuplicate(
+            incoming = screenshotDraft.copy(isDraft = false),
+            recentCandidates = listOf(pollutedExisting)
+        )
+        assertNotNull(screenshotMerged)
+        assertEquals("椒美丽·麻辣香锅", screenshotMerged!!.merchant)
+        assertEquals("美团", LocalRegexParser.detectOrderPlatform(screenshotMerged))
+        assertEquals("", screenshotMerged.summary)
+
+        // 4. Legacy "美团 · 店名" DB rows strip cleanly for display & still show 美团 badge, while "转账 · 张三" stays intact
+        assertEquals("爷爷不泡茶", LocalRegexParser.stripLeadingPlatformPrefix("美团 · 爷爷不泡茶"))
+        assertEquals("椒美丽·麻辣香锅", LocalRegexParser.stripLeadingPlatformPrefix("美团 · 椒美丽·麻辣香锅"))
+        assertEquals("转账 · 张三", LocalRegexParser.stripLeadingPlatformPrefix("转账 · 张三"))
+        assertEquals("美团", LocalRegexParser.detectOrderPlatform(merchant = "美团 · 爷爷不泡茶"))
+
+        // 5. Status bar / Dynamic Island ("18:09 美团 取货中 19:08送达") must NOT falsely tag an unrelated McDonald's bill
+        val mcdWithMeituanIsland = Bill(
+            id = 803L,
+            type = BillType.EXPENSE,
+            amountCent = 1490L,
+            merchant = "麦当劳",
+            category = "餐饮",
+            payMethod = "支付宝",
+            source = BillSource.SCREENSHOT,
+            sourceApp = "com.eg.android.AlipayGphone",
+            rawText = """
+                18:09 美团 取货中 19:08送达
+                账单详情 全部账单
+                麦当劳
+                -14.90
+                交易成功
+                支付时间 2026-12-26 18:05:00
+                收款方全称 金拱门（中国）有限公司
+            """.trimIndent()
+        )
+        assertNull(LocalRegexParser.detectOrderPlatform(mcdWithMeituanIsland))
+
+        // 6. Search by "美团" still matches clean-titled Meituan bills via detected platform
+        val searchHits = filterBillsForSearch(listOf(enriched, mcdWithMeituanIsland), "美团")
+        assertEquals(listOf(801L), searchHits.map { it.id })
+
+        // 7. Notification boilerplate ("交易提醒 你有一笔27.39..." / "账户余额...") never pollutes summary or edit note
+        val notifBill = LocalRegexParser.parseNotification(
+            text = "交易提醒 你有一笔27.39元的支出，账户余额1200.00元",
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = midWordParsed.occurredAt - 3_000L,
+            ruleLookup = { null }
+        )!!
+        assertEquals("", notifBill.summary)
+        val pollutedNotifExisting = pollutedExisting.copy(summary = "交易提醒 你有一笔27.39元的支出，账户余额1200.00元")
+        assertEquals("", BillDeduplicator.buildEnrichedBill(pollutedNotifExisting, midWordParsed).summary)
+        assertFalse(shouldAppendSummaryToNote("椒美丽·麻辣香锅", "交易提醒 你有一笔27.39元的支出"))
+        assertFalse(shouldAppendSummaryToNote("美团 · 椒美丽·麻辣香锅", "交易提醒 你有一笔27.39"))
+
+        // 4. Historical polluted non-platform record ("麦当劳  ¥ 14.90") self-heals to clean "麦当劳"
+        val pollutedMcd = Bill(
+            id = 802L,
+            type = BillType.EXPENSE,
+            amountCent = 1490L,
+            merchant = "麦当劳  ¥ 14.90",
+            summary = "支付成功页自动识别",
+            category = "餐饮",
+            payMethod = "支付宝",
+            source = BillSource.ACCESSIBILITY,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = 1_798_110_240_000L,
+            rawText = liveMcdText,
+            isDraft = false
+        )
+        val cleanMcdDetail = pollutedMcd.copy(
+            id = 0L,
+            merchant = "麦当劳",
+            summary = "",
+            source = BillSource.SCREENSHOT
+        )
+        val mcdTarget = BillDeduplicator.selectEnrichableTarget(cleanMcdDetail, listOf(pollutedMcd))
+        assertNotNull(mcdTarget)
+        assertEquals("麦当劳", BillDeduplicator.buildEnrichedBill(mcdTarget!!, cleanMcdDetail).merchant)
+        val mcdScreenshotMerged = BillDeduplicator.mergeIfDuplicate(cleanMcdDetail, listOf(pollutedMcd))
+        assertNotNull(mcdScreenshotMerged)
+        assertEquals("麦当劳", mcdScreenshotMerged!!.merchant)
+
+        // 8. Manual single-select platform tag override & explicit clear persist through detection and JSON backup
+        val overriddenToDouyin = enriched.copy(platformTag = "抖音")
+        assertEquals("抖音", LocalRegexParser.detectOrderPlatform(overriddenToDouyin))
+        val explicitlyCleared = enriched.copy(platformTag = com.example.snapledger.data.PLATFORM_TAG_NONE)
+        assertNull(LocalRegexParser.detectOrderPlatform(explicitlyCleared))
+
+        val exportedJson = BackupCodec.exportJson(listOf(overriddenToDouyin, explicitlyCleared), emptyMap())
+        val (restoredBills, _) = BackupCodec.parseJson(exportedJson)
+        assertEquals("抖音", LocalRegexParser.detectOrderPlatform(restoredBills[0]))
+        assertNull(LocalRegexParser.detectOrderPlatform(restoredBills[1]))
     }
 }

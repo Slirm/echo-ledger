@@ -50,6 +50,7 @@ import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillType
 import com.example.snapledger.data.formatCent
 import com.example.snapledger.data.formatCentPlain
+import com.example.snapledger.domain.LocalRegexParser
 import kotlinx.coroutines.delay
 import java.time.ZoneId
 
@@ -73,6 +74,7 @@ internal fun filterBillsForSearch(bills: List<Bill>, rawQuery: String): List<Bil
         val catLower = bill.category.lowercase()
         val noteLower = bill.summary.lowercase()
         val merchantLower = bill.merchant.lowercase()
+        val platformLower = LocalRegexParser.detectOrderPlatform(bill)?.lowercase().orEmpty()
 
         tokens.all { token ->
             val cleanToken = token.lowercase()
@@ -80,6 +82,7 @@ internal fun filterBillsForSearch(bills: List<Bill>, rawQuery: String): List<Bil
             catLower.contains(cleanToken) ||
                 noteLower.contains(cleanToken) ||
                 merchantLower.contains(cleanToken) ||
+                (platformLower.isNotEmpty() && platformLower.contains(cleanToken)) ||
                 (numToken.isNotEmpty() && (
                     plainAmt.contains(numToken) ||
                         formattedAmt.contains(numToken) ||

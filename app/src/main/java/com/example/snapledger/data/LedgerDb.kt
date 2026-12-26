@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 // shortcut: uses platform SQLiteOpenHelper directly instead of Room/KSP to avoid AGP 9.5 + Kotlin 2.2 plugin friction; migrate to Room only if schema migrations grow complex
-class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "snap_ledger.db", null, 2) {
+class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "snap_ledger.db", null, 3) {
 
     private val lock = Any()
     private val _bills = MutableStateFlow<List<Bill>>(emptyList())
@@ -41,7 +41,8 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
                 occurred_at INTEGER NOT NULL,
                 raw_text TEXT NOT NULL DEFAULT '',
                 is_draft INTEGER NOT NULL DEFAULT 0,
-                include_in_budget INTEGER NOT NULL DEFAULT 1
+                include_in_budget INTEGER NOT NULL DEFAULT 1,
+                platform_tag TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent()
         )
@@ -77,6 +78,11 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
         if (oldVersion < 2) {
             runCatching {
                 db.execSQL("ALTER TABLE bills ADD COLUMN include_in_budget INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+        if (oldVersion < 3) {
+            runCatching {
+                db.execSQL("ALTER TABLE bills ADD COLUMN platform_tag TEXT NOT NULL DEFAULT ''")
             }
         }
     }
@@ -323,10 +329,12 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
         put("raw_text", rawText)
         put("is_draft", if (isDraft) 1 else 0)
         put("include_in_budget", if (includeInBudget) 1 else 0)
+        put("platform_tag", platformTag)
     }
 
     private fun Cursor.toBill(): Bill {
         val budgetCol = getColumnIndex("include_in_budget")
+        val platformCol = getColumnIndex("platform_tag")
         return Bill(
             id = getLong(getColumnIndexOrThrow("id")),
             type = BillType.fromString(getString(getColumnIndexOrThrow("type"))),
@@ -340,7 +348,8 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
             occurredAt = getLong(getColumnIndexOrThrow("occurred_at")),
             rawText = getString(getColumnIndexOrThrow("raw_text")),
             isDraft = getInt(getColumnIndexOrThrow("is_draft")) != 0,
-            includeInBudget = if (budgetCol >= 0) getInt(budgetCol) != 0 else true
+            includeInBudget = if (budgetCol >= 0) getInt(budgetCol) != 0 else true,
+            platformTag = if (platformCol >= 0) getString(platformCol).orEmpty() else ""
         )
     }
 }

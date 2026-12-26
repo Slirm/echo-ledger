@@ -28,6 +28,10 @@ enum class BillSource(val label: String, val richness: Int) {
     }
 }
 
+const val PLATFORM_TAG_NONE = "__NONE__"
+
+val ORDER_PLATFORM_OPTIONS = listOf("美团", "淘宝", "京东", "拼多多", "抖音", "饿了么", "天猫")
+
 data class Bill(
     val id: Long = 0L,
     val type: BillType = BillType.EXPENSE,
@@ -41,7 +45,8 @@ data class Bill(
     val occurredAt: Long = System.currentTimeMillis(),
     val rawText: String = "",
     val isDraft: Boolean = false,
-    val includeInBudget: Boolean = true
+    val includeInBudget: Boolean = true,
+    val platformTag: String = ""
 )
 
 data class PendingTask(

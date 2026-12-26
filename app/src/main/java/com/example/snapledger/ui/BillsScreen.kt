@@ -77,6 +77,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,6 +89,7 @@ import com.example.snapledger.collector.PaymentAccessibilityService
 import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillType
 import com.example.snapledger.data.formatCent
+import com.example.snapledger.domain.LocalRegexParser
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.LocalDate
@@ -1102,17 +1104,30 @@ internal fun TimelineBillRow(
                         suppressClickAfterLongPress = false
                     }
                 ) {
+                    val displayMerchant = remember(bill.merchant) {
+                        LocalRegexParser.stripLeadingPlatformPrefix(bill.merchant)
+                    }
+                    val orderPlatform = remember(
+                        bill.id,
+                        bill.platformTag,
+                        bill.merchant,
+                        bill.sourceApp,
+                        bill.summary,
+                        bill.rawText
+                    ) {
+                        LocalRegexParser.detectOrderPlatform(bill)
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        CategoryIconBadge(category = bill.category, merchant = bill.merchant, size = 36.dp)
+                        CategoryIconBadge(category = bill.category, merchant = displayMerchant, size = 36.dp)
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = bill.merchant,
+                                text = displayMerchant,
                                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
                                 fontWeight = FontWeight.SemiBold,
                                 color = EmeraldTokens.TextPrimary,
@@ -1135,22 +1150,35 @@ internal fun TimelineBillRow(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false)
                                 )
-                                val badgeText = when {
-                                    bill.isDraft -> "草稿"
-                                    bill.sourceApp.startsWith("recurring_") -> "定时"
-                                    else -> bill.source.label
+                                if (orderPlatform != null) {
+                                    PlatformTagPill(platform = orderPlatform)
                                 }
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .background(if (bill.isDraft) EmeraldTokens.WarningAmber.copy(alpha = 0.14f) else EmeraldTokens.TagBg)
-                                        .padding(horizontal = 5.dp, vertical = 0.5.dp)
-                                ) {
-                                    Text(
-                                        text = badgeText,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                                        color = if (bill.isDraft) EmeraldTokens.WarningAmber else EmeraldTokens.TextSecondary
-                                    )
+                                if (bill.isDraft) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(EmeraldTokens.WarningAmber.copy(alpha = 0.14f))
+                                            .padding(horizontal = 5.dp, vertical = 0.5.dp)
+                                    ) {
+                                        Text(
+                                            text = "草稿",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                                            color = EmeraldTokens.WarningAmber
+                                        )
+                                    }
+                                } else if (bill.sourceApp.startsWith("recurring_")) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(EmeraldTokens.TagBg)
+                                            .padding(horizontal = 5.dp, vertical = 0.5.dp)
+                                    ) {
+                                        Text(
+                                            text = "定时",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                                            color = EmeraldTokens.TextSecondary
+                                        )
+                                    }
                                 }
                                 if (bill.type == BillType.EXPENSE && !bill.includeInBudget) {
                                     Box(
@@ -1220,5 +1248,39 @@ internal fun TimelineBillRow(
                 }
             }
         }
+    }
+}
+
+internal fun platformTagColor(platform: String): Color = when (platform) {
+    "美团" -> Color(0xFFF5A800)
+    "饿了么" -> Color(0xFF0091FF)
+    "淘宝" -> Color(0xFFFF6A00)
+    "天猫" -> Color(0xFFE51937)
+    "京东" -> Color(0xFFE1251B)
+    "拼多多" -> Color(0xFFE02E24)
+    "抖音" -> Color(0xFF22262E)
+    else -> EmeraldTokens.CharcoalTop
+}
+
+@Composable
+internal fun PlatformTagPill(platform: String) {
+    val bgColor = platformTagColor(platform)
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(3.5.dp))
+            .background(bgColor)
+            .padding(horizontal = 4.dp, vertical = 1.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = platform,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 8.5.sp,
+                lineHeight = 10.sp,
+                platformStyle = PlatformTextStyle(includeFontPadding = false)
+            ),
+            fontWeight = FontWeight.Medium,
+            color = Color.White
+        )
     }
 }

@@ -62,6 +62,7 @@ object BackupCodec {
                     put("rawText", bill.rawText)
                     put("isDraft", bill.isDraft)
                     put("includeInBudget", bill.includeInBudget)
+                    if (bill.platformTag.isNotEmpty()) put("platformTag", bill.platformTag)
                 }
             )
         }
@@ -111,7 +112,8 @@ object BackupCodec {
                     occurredAt = obj.optLong("occurredAt", System.currentTimeMillis()),
                     rawText = obj.optString("rawText", ""),
                     isDraft = obj.optBoolean("isDraft", false),
-                    includeInBudget = obj.optBoolean("includeInBudget", true)
+                    includeInBudget = obj.optBoolean("includeInBudget", true),
+                    platformTag = obj.optString("platformTag", "")
                 )
             )
         }

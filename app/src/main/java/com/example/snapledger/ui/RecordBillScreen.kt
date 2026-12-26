@@ -9,6 +9,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -63,6 +65,8 @@ import com.example.snapledger.data.BillSource
 import com.example.snapledger.data.BillType
 import com.example.snapledger.data.DEFAULT_CATEGORIES
 import com.example.snapledger.data.INCOME_CATEGORIES
+import com.example.snapledger.data.ORDER_PLATFORM_OPTIONS
+import com.example.snapledger.data.PLATFORM_TAG_NONE
 import com.example.snapledger.data.formatCentPlain
 import com.example.snapledger.domain.LocalRegexParser
 import kotlinx.coroutines.delay
@@ -75,26 +79,16 @@ import java.util.Locale
 
 private val DATE_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM月dd日 HH:mm")
 private val TIME_ONLY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
-private val AUTO_PLACEHOLDER_SUMMARIES = setOf(
-    "支付成功页自动识别",
-    "账单详情自动识别",
-    "本地 OCR 识别",
-    "微信支付转账",
-    "微信零钱入账"
-)
 
 internal fun shouldAppendSummaryToNote(merchant: String, summary: String): Boolean {
     val s = summary.trim()
-    val m = merchant.trim()
-    if (s.isEmpty() || s == m || s in AUTO_PLACEHOLDER_SUMMARIES || s.startsWith("离线草稿")) return false
-    if (m.contains(" · ")) {
-        val tail = m.substringAfter(" · ").trim()
-        if (tail.length >= 2 && s.contains(tail, ignoreCase = true)) return false
-    }
+    val m = LocalRegexParser.stripLeadingPlatformPrefix(merchant).trim()
+    if (s.isEmpty() || s == m || s == merchant.trim() || LocalRegexParser.isNoiseSummary(s)) return false
     if (m.length >= 2 && s.contains(m, ignoreCase = true)) return false
     return true
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RecordBillScreen(
     initial: Bill?,
@@ -111,15 +105,19 @@ fun RecordBillScreen(
     var type by remember(initial) { mutableStateOf(initial?.type ?: BillType.EXPENSE) }
     var amountText by remember(initial) { mutableStateOf(initial?.let { formatCentPlain(it.amountCent) } ?: "") }
     var noteText by remember(initial) {
+        val cleanInitialMerchant = initial?.merchant?.let { LocalRegexParser.stripLeadingPlatformPrefix(it) }.orEmpty()
         mutableStateOf(
             when {
                 initial == null -> ""
-                shouldAppendSummaryToNote(initial.merchant, initial.summary) -> "${initial.merchant} ${initial.summary}"
-                else -> initial.merchant
+                shouldAppendSummaryToNote(cleanInitialMerchant, initial.summary) -> "$cleanInitialMerchant ${initial.summary}"
+                else -> cleanInitialMerchant
             }
         )
     }
     var category by remember(initial) { mutableStateOf(initial?.category ?: "交通") }
+    var selectedPlatform by remember(initial) {
+        mutableStateOf(initial?.let { LocalRegexParser.detectOrderPlatform(it) })
+    }
     var occurredAt by remember(initial) {
         mutableLongStateOf(initial?.occurredAt ?: System.currentTimeMillis())
     }
@@ -160,21 +158,34 @@ fun RecordBillScreen(
         }
         val cleanNote = noteText.trim()
         val finalMerchant = cleanNote.ifEmpty { category }
+        val finalSummary = if (cleanNote.isNotEmpty() && cleanNote != finalMerchant) cleanNote else ""
+        val finalPlatformTag = when {
+            selectedPlatform != null -> selectedPlatform!!
+            initial != null && LocalRegexParser.detectOrderPlatform(
+                merchant = finalMerchant,
+                sourceApp = initial.sourceApp,
+                summary = finalSummary,
+                rawText = initial.rawText
+            ) != null -> PLATFORM_TAG_NONE
+            else -> ""
+        }
         val saved = (initial ?: Bill(amountCent = cent, merchant = finalMerchant, source = BillSource.MANUAL)).copy(
             type = type,
             amountCent = cent,
             merchant = finalMerchant,
-            summary = if (cleanNote.isNotEmpty() && cleanNote != finalMerchant) cleanNote else "",
+            summary = finalSummary,
             category = category,
             payMethod = initial?.payMethod ?: "",
             occurredAt = occurredAt,
             isDraft = false,
-            includeInBudget = initial?.includeInBudget ?: true
+            includeInBudget = initial?.includeInBudget ?: true,
+            platformTag = finalPlatformTag
         )
         onSave(saved, keepOpen)
         if (keepOpen) {
             amountText = ""
             noteText = ""
+            selectedPlatform = null
             errorMsg = null
             occurredAt = System.currentTimeMillis()
             focusRequester.requestFocus()
@@ -404,6 +415,71 @@ fun RecordBillScreen(
                                     }
                                     repeat(5 - rowCats.size) {
                                         Spacer(Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Single-select platform tag card (tap again or tap "清除" to clear)
+                    GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "平台标签",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = EmeraldTokens.TextSecondary
+                                )
+                                if (selectedPlatform != null) {
+                                    Text(
+                                        text = "清除",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = EmeraldTokens.TextMuted,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable { selectedPlatform = null }
+                                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val platformOptions = remember(selectedPlatform) {
+                                    val cur = selectedPlatform
+                                    if (cur != null && cur !in ORDER_PLATFORM_OPTIONS) {
+                                        ORDER_PLATFORM_OPTIONS + cur
+                                    } else ORDER_PLATFORM_OPTIONS
+                                }
+                                for (platform in platformOptions) {
+                                    val selected = selectedPlatform == platform
+                                    val activeBg = platformTagColor(platform)
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (selected) activeBg else EmeraldTokens.TagBg)
+                                            .clickable {
+                                                selectedPlatform = if (selected) null else platform
+                                            }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = platform,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (selected) Color.White else EmeraldTokens.TextSecondary
+                                        )
                                     }
                                 }
                             }

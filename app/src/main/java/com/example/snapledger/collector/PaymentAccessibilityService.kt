@@ -252,12 +252,18 @@ class PaymentAccessibilityService : AccessibilityService() {
                         markHandled(detailSig, now, updateActiveLive = false)
                         appendDiagLog("详情无需补全(${extractMs}ms/节点=$nodeCount): amt=${amt}分 prod=$prodHint")
                     } else {
+                        val parsedDetail = LiveScreenBillParser.parseAccessibilityBillDetail(
+                            text = nodeText,
+                            sourceApp = pkg,
+                            occurredAt = now,
+                            ruleLookup = { null }
+                        )
                         val allLines = nodeText.lines()
                         val idx = allLines.indexOfFirst { it.contains("商品说明") || it.contains("商品名称") }
                         val ctx = if (idx >= 0) {
                             allLines.subList((idx - 1).coerceAtLeast(0), (idx + 3).coerceAtMost(allLines.size)).joinToString(" | ").take(120)
                         } else ""
-                        appendDiagLog("详情未命中补全(${extractMs}ms/节点=$nodeCount): amt=${amt}分 tx=${if (txId.isEmpty()) "无" else "有"} prod=${if (prodHint.isEmpty()) "无" else prodHint} ctx=[$ctx]")
+                        appendDiagLog("详情未命中补全(${extractMs}ms/节点=$nodeCount): amt=${amt}分 parsed=${parsedDetail?.merchant ?: "null"} tx=${if (txId.isEmpty()) "无" else "有"} prod=${if (prodHint.isEmpty()) "无" else prodHint} ctx=[$ctx]")
                     }
                 }
                 return

@@ -62,19 +62,25 @@ object BillDeduplicator {
         val targetSpec = merchantSpecificity(target.merchant, target.payMethod)
         val incomingSpec = merchantSpecificity(incoming.merchant, incoming.payMethod)
         val incomingMoreSpecific = incomingSpec > targetSpec
+        val incomingCleansPollutedMerchant =
+            LocalRegexParser.hasPollutedTrailingAmount(target.merchant) &&
+                !LocalRegexParser.hasPollutedTrailingAmount(incoming.merchant) &&
+                incomingSpec >= targetSpec &&
+                incomingSpec > 0
         val incomingStrictlyRicher = incoming.source.richness > target.source.richness || target.isDraft
         val incomingUpgradesSameRichness = incoming.source.richness == target.source.richness &&
             incomingSpec > 0 &&
             (targetSpec == 0 ||
                 incomingMoreSpecific ||
+                incomingCleansPollutedMerchant ||
                 (incomingSpec == targetSpec &&
                     incoming.merchant.length > target.merchant.length &&
                     incoming.merchant.contains(target.merchant)))
         val preferIncoming = incomingStrictlyRicher || incomingUpgradesSameRichness
-        val preferDetailFields = preferIncoming || incomingMoreSpecific
+        val preferDetailFields = preferIncoming || incomingMoreSpecific || incomingCleansPollutedMerchant
 
         val mergedMerchant = when {
-            incomingMoreSpecific -> incoming.merchant
+            incomingMoreSpecific || incomingCleansPollutedMerchant -> incoming.merchant
             preferIncoming && incomingSpec >= targetSpec && incomingSpec > 0 -> incoming.merchant
             incomingSpec == targetSpec && incomingSpec > 0 &&
                 incoming.merchant.length > target.merchant.length &&
@@ -85,13 +91,13 @@ object BillDeduplicator {
         }
         val mergedSummary = when {
             preferDetailFields && isConcreteSummary(incoming.summary) && !incoming.isDraft ->
-                if (isEnhancedPlatformMerchant(mergedMerchant) && isRedundantSummaryForMerchant(mergedMerchant, incoming.summary)) ""
+                if (isRedundantSummaryForMerchant(mergedMerchant, incoming.summary)) ""
                 else incoming.summary
             isConcreteSummary(target.summary) ->
-                if (isEnhancedPlatformMerchant(mergedMerchant) && isRedundantSummaryForMerchant(mergedMerchant, target.summary)) ""
+                if (isRedundantSummaryForMerchant(mergedMerchant, target.summary)) ""
                 else target.summary
             incoming.summary.isNotBlank() && isConcreteSummary(incoming.summary) ->
-                if (isEnhancedPlatformMerchant(mergedMerchant) && isRedundantSummaryForMerchant(mergedMerchant, incoming.summary)) ""
+                if (isRedundantSummaryForMerchant(mergedMerchant, incoming.summary)) ""
                 else incoming.summary
             else -> ""
         }
@@ -128,22 +134,15 @@ object BillDeduplicator {
     private fun isConcreteMerchant(merchant: String, payMethod: String): Boolean =
         merchantSpecificity(merchant, payMethod) > 0
 
-    private fun isEnhancedPlatformMerchant(merchant: String): Boolean =
-        merchant.contains(" · ")
-
     private fun isRedundantSummaryForMerchant(merchant: String, summary: String): Boolean {
         val s = summary.trim()
         if (s.isEmpty() || !isConcreteSummary(s)) return true
-        val tail = merchant.substringAfter(" · ", missingDelimiterValue = "").trim()
-        return tail.length >= 2 && s.contains(tail, ignoreCase = true)
+        val clean = LocalRegexParser.stripLeadingPlatformPrefix(merchant).trim()
+        return clean.length >= 2 && s.contains(clean, ignoreCase = true)
     }
 
     private fun isConcreteSummary(summary: String): Boolean =
-        summary.isNotBlank() &&
-            summary != "本地 OCR 识别" &&
-            summary != "支付成功页自动识别" &&
-            summary != "账单详情自动识别" &&
-            !summary.startsWith("离线草稿")
+        !LocalRegexParser.isNoiseSummary(summary)
 
     /**
      * Pure target selection for silent detail-page enrichment (never creates a new bill):
@@ -157,12 +156,17 @@ object BillDeduplicator {
         if (detailSpec <= 0) return null
 
         val detailTxId = LocalRegexParser.extractTransactionId(detailBill.rawText)
+        val detailHasPollutedAmount = LocalRegexParser.hasPollutedTrailingAmount(detailBill.merchant)
         val eligible = candidates.filter { existing ->
             if (existing.source == BillSource.MANUAL) return@filter false
             if (existing.amountCent != detailBill.amountCent || existing.type != detailBill.type) return@filter false
             val existingTxId = LocalRegexParser.extractTransactionId(existing.rawText)
             if (detailTxId != null && existingTxId != null && detailTxId != existingTxId) return@filter false
-            merchantSpecificity(existing.merchant, existing.payMethod) < detailSpec
+            val existingSpec = merchantSpecificity(existing.merchant, existing.payMethod)
+            val cleansPolluted = !detailHasPollutedAmount &&
+                LocalRegexParser.hasPollutedTrailingAmount(existing.merchant) &&
+                detailSpec >= existingSpec
+            existingSpec < detailSpec || cleansPolluted
         }
         if (eligible.isEmpty()) return null
 
@@ -183,9 +187,10 @@ object BillDeduplicator {
         ruleLookup: (String) -> String? = { null }
     ): Bill {
         val mergedSummary = when {
-            isEnhancedPlatformMerchant(detailBill.merchant) &&
-                isRedundantSummaryForMerchant(detailBill.merchant, target.summary) -> ""
-            isConcreteSummary(detailBill.summary) && !isConcreteSummary(target.summary) -> detailBill.summary
+            isRedundantSummaryForMerchant(detailBill.merchant, target.summary) -> ""
+            isConcreteSummary(detailBill.summary) && !isConcreteSummary(target.summary) ->
+                if (isRedundantSummaryForMerchant(detailBill.merchant, detailBill.summary)) ""
+                else detailBill.summary
             !isConcreteSummary(target.summary) -> ""
             else -> target.summary
         }

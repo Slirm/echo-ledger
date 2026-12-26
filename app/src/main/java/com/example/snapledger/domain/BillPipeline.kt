@@ -192,6 +192,10 @@ object BillPipeline {
                 isDraft = false
             )
             val res = BillDeduplicator.upsert(db, finalBill)
+            Log.d(
+                "SnapLedgerOCR",
+                "Image bill parsed: amount=${finalBill.amountCent} merchant=${finalBill.merchant} -> saved=${res.bill.merchant} merged=${res.merged} exactDup=${res.exactDuplicate}"
+            )
             if (!res.exactDuplicate) {
                 BillNotifier.showBillSaved(context, res.bill, res.merged)
             }

@@ -59,6 +59,7 @@ import kotlin.math.hypot
 import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillType
 import com.example.snapledger.data.formatCent
+import com.example.snapledger.domain.LocalRegexParser
 import java.time.Instant
 import java.time.YearMonth
 import java.time.ZoneId
@@ -462,13 +463,15 @@ fun StatsScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
+                                        val displayMerchant = LocalRegexParser.stripLeadingPlatformPrefix(bill.merchant)
+                                        val orderPlatform = LocalRegexParser.detectOrderPlatform(bill)
                                         Column(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .padding(end = 12.dp)
                                         ) {
                                             Text(
-                                                text = bill.merchant.ifBlank { bill.category },
+                                                text = displayMerchant.ifBlank { bill.category },
                                                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.5.sp),
                                                 fontWeight = FontWeight.Medium,
                                                 color = EmeraldTokens.TextPrimary,
@@ -476,19 +479,31 @@ fun StatsScreen(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             Spacer(Modifier.height(2.dp))
-                                            Text(
-                                                text = buildString {
-                                                    append(timeStr)
-                                                    if (bill.summary.isNotBlank() && bill.summary != bill.merchant) {
-                                                        append(" · ")
-                                                        append(bill.summary)
-                                                    }
-                                                },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = EmeraldTokens.TextSecondary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Text(
+                                                    text = buildString {
+                                                        append(timeStr)
+                                                        if (!LocalRegexParser.isNoiseSummary(bill.summary) &&
+                                                            bill.summary != displayMerchant &&
+                                                            bill.summary != bill.merchant
+                                                        ) {
+                                                            append(" · ")
+                                                            append(bill.summary)
+                                                        }
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = EmeraldTokens.TextSecondary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
+                                                )
+                                                if (orderPlatform != null) {
+                                                    PlatformTagPill(platform = orderPlatform)
+                                                }
+                                            }
                                         }
                                         TabularAmountText(
                                             text = "${sign}¥${formatCent(bill.amountCent)}",
