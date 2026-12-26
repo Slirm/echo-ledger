@@ -4,28 +4,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AccountBalanceWallet
-import androidx.compose.material.icons.rounded.CardGiftcard
-import androidx.compose.material.icons.rounded.ChildCare
-import androidx.compose.material.icons.rounded.Devices
-import androidx.compose.material.icons.rounded.DirectionsCar
-import androidx.compose.material.icons.rounded.FitnessCenter
-import androidx.compose.material.icons.rounded.Flight
-import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Label
-import androidx.compose.material.icons.rounded.LocalCafe
-import androidx.compose.material.icons.rounded.MedicalServices
-import androidx.compose.material.icons.rounded.Payments
-import androidx.compose.material.icons.rounded.Pets
-import androidx.compose.material.icons.rounded.Restaurant
-import androidx.compose.material.icons.rounded.School
-import androidx.compose.material.icons.rounded.ShoppingBag
-import androidx.compose.material.icons.rounded.Smartphone
-import androidx.compose.material.icons.rounded.Spa
-import androidx.compose.material.icons.rounded.SportsEsports
-import androidx.compose.material.icons.rounded.Work
-import androidx.compose.material.icons.automirrored.rounded.TrendingUp
 import kotlin.math.abs
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
@@ -75,31 +53,31 @@ fun categoryAccentColor(category: String): Color = when {
 
 private fun categoryIcon(category: String, merchant: String): ImageVector = when {
     category == "餐饮" -> if (merchant.contains("咖啡") || merchant.contains("库迪") || merchant.contains("茶") || merchant.contains("瑞幸") || merchant.contains("星巴克")) {
-        Icons.Rounded.LocalCafe
+        AppIcons.LocalCafe
     } else {
-        Icons.Rounded.Restaurant
+        AppIcons.Restaurant
     }
-    category == "交通" -> Icons.Rounded.DirectionsCar
-    category == "住房" -> Icons.Rounded.Home
-    category == "购物" -> Icons.Rounded.ShoppingBag
-    category == "娱乐" -> Icons.Rounded.SportsEsports
-    category == "通讯" -> Icons.Rounded.Smartphone
-    category == "医疗" -> Icons.Rounded.MedicalServices
-    category == "教育" -> Icons.Rounded.School
-    category == "投资" -> Icons.AutoMirrored.Rounded.TrendingUp
-    category == "工资" -> Icons.Rounded.Payments
-    category == "奖金" -> Icons.Rounded.CardGiftcard
-    category == "副业" -> Icons.Rounded.Work
-    category == "其它收入" -> Icons.Rounded.AccountBalanceWallet
-    category.contains("宠物") || category.contains("猫") || category.contains("狗") -> Icons.Rounded.Pets
-    category.contains("健身") || category.contains("运动") -> Icons.Rounded.FitnessCenter
-    category.contains("奶茶") || category.contains("咖啡") || category.contains("茶") -> Icons.Rounded.LocalCafe
-    category.contains("育儿") || category.contains("宝宝") || category.contains("母婴") -> Icons.Rounded.ChildCare
-    category.contains("护肤") || category.contains("美容") || category.contains("理发") -> Icons.Rounded.Spa
-    category.contains("旅行") || category.contains("旅游") -> Icons.Rounded.Flight
-    category.contains("数码") || category.contains("电子") -> Icons.Rounded.Devices
-    category.contains("人情") || category.contains("礼物") || category.contains("红包") -> Icons.Rounded.CardGiftcard
-    else -> Icons.Rounded.Label
+    category == "交通" -> AppIcons.DirectionsCar
+    category == "住房" -> AppIcons.Home
+    category == "购物" -> AppIcons.ShoppingBag
+    category == "娱乐" -> AppIcons.SportsEsports
+    category == "通讯" -> AppIcons.Smartphone
+    category == "医疗" -> AppIcons.MedicalServices
+    category == "教育" -> AppIcons.School
+    category == "投资" -> AppIcons.TrendingUp
+    category == "工资" -> AppIcons.Payments
+    category == "奖金" -> AppIcons.CardGiftcard
+    category == "副业" -> AppIcons.Work
+    category == "其它收入" -> AppIcons.AccountBalanceWallet
+    category.contains("宠物") || category.contains("猫") || category.contains("狗") -> AppIcons.Pets
+    category.contains("健身") || category.contains("运动") -> AppIcons.FitnessCenter
+    category.contains("奶茶") || category.contains("咖啡") || category.contains("茶") -> AppIcons.LocalCafe
+    category.contains("育儿") || category.contains("宝宝") || category.contains("母婴") -> AppIcons.ChildCare
+    category.contains("护肤") || category.contains("美容") || category.contains("理发") -> AppIcons.Spa
+    category.contains("旅行") || category.contains("旅游") -> AppIcons.Flight
+    category.contains("数码") || category.contains("电子") -> AppIcons.Devices
+    category.contains("人情") || category.contains("礼物") || category.contains("红包") -> AppIcons.CardGiftcard
+    else -> AppIcons.Label
 }
 
 @Composable

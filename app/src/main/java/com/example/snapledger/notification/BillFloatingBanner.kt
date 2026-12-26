@@ -342,12 +342,9 @@ class BillFloatingBanner(private val service: AccessibilityService) {
                                 val updated = activeBill.copy(category = cat)
                                 activeBill = updated
                                 SnapLedgerApp.db.updateBill(updated)
-                                if (updated.merchant.isNotBlank() && updated.merchant != updated.payMethod) {
-                                    SnapLedgerApp.db.saveMerchantRule(updated.merchant, cat)
-                                }
                                 iconView.setImageDrawable(CategoryGlyphDrawable(cat, Color.WHITE))
                                 statusDot.background = roundedBg(Color.parseColor("#10B981"), dp(4).toFloat())
-                                subtitleView.text = "已改为「$cat」· 下次同商户自动归类"
+                                subtitleView.text = "已改为「$cat」"
                                 subtitleView.setTextColor(Color.parseColor("#34D399"))
                                 categorySection.visibility = View.GONE
                                 styleSwitchCatButton(false)

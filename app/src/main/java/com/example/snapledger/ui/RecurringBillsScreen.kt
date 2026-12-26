@@ -24,11 +24,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.CalendarToday
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -146,7 +141,7 @@ fun RecurringBillsScreen(
                         modifier = Modifier.align(Alignment.CenterStart)
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            imageVector = AppIcons.ArrowBack,
                             contentDescription = "返回",
                             tint = EmeraldTokens.TextPrimary
                         )
@@ -265,7 +260,7 @@ fun RecurringBillsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Add,
+                            imageVector = AppIcons.Add,
                             contentDescription = null,
                             tint = Color.White,
                             modifier = Modifier.size(20.dp)
@@ -525,7 +520,7 @@ private fun RecurringBillEditorPage(
                         modifier = Modifier.align(Alignment.CenterStart)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Close,
+                            imageVector = AppIcons.Close,
                             contentDescription = "关闭",
                             tint = EmeraldTokens.TextPrimary
                         )
@@ -931,7 +926,7 @@ private fun RecurringBillEditorPage(
                                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.CalendarToday,
+                                        imageVector = AppIcons.CalendarToday,
                                         contentDescription = null,
                                         tint = EmeraldTokens.AccentBlue,
                                         modifier = Modifier.size(13.dp)

@@ -26,17 +26,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -48,7 +47,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -56,6 +58,7 @@ import com.example.snapledger.data.AppSettings
 import com.example.snapledger.data.DEFAULT_CATEGORIES
 import com.example.snapledger.data.INCOME_CATEGORIES
 import com.example.snapledger.data.MerchantRule
+import com.example.snapledger.data.defaultAutoIgnoreKeywords
 import com.example.snapledger.data.normalizeCategoryList
 
 private val SUGGESTED_EXPENSE_CATEGORIES = listOf(
@@ -324,7 +327,7 @@ fun MerchantRulesScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.Edit,
+                                        imageVector = AppIcons.Edit,
                                         contentDescription = "编辑",
                                         tint = EmeraldTokens.TextSecondary,
                                         modifier = Modifier.size(17.dp)
@@ -338,7 +341,7 @@ fun MerchantRulesScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        imageVector = AppIcons.DeleteOutline,
                                         contentDescription = "删除",
                                         tint = EmeraldTokens.DangerCoral,
                                         modifier = Modifier.size(18.dp)
@@ -393,7 +396,7 @@ private fun ManageTopBar(
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                imageVector = AppIcons.ArrowBack,
                 contentDescription = "返回",
                 tint = EmeraldTokens.TextPrimary,
                 modifier = Modifier.size(20.dp)
@@ -419,7 +422,7 @@ private fun ManageTopBar(
                 horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Add,
+                    imageVector = AppIcons.Add,
                     contentDescription = null,
                     tint = Color.White,
                     modifier = Modifier.size(16.dp)
@@ -731,4 +734,262 @@ private fun MerchantRuleEditDialog(
             }
         }
     )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun AutoIgnoreRulesScreen(
+    settings: AppSettings,
+    onSaveSettings: (AppSettings) -> Unit,
+    onClose: () -> Unit
+) {
+    BackHandler(onBack = onClose)
+
+    val keyboardController = LocalSoftwareKeyboardController.current
+    var inputText by remember { mutableStateOf("") }
+    val enabled = settings.enableAutoIgnore
+    val keywords = settings.autoIgnoreKeywords
+
+    fun addFromInput() {
+        val parts = inputText
+            .split(',', '，', '、', '\n', ' ')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (parts.isNotEmpty()) {
+            val updated = (keywords + parts).distinct()
+            onSaveSettings(settings.copy(autoIgnoreKeywords = updated))
+            inputText = ""
+            keyboardController?.hide()
+        }
+    }
+
+    EmeraldBackdrop {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+        ) {
+            // Top bar
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            keyboardController?.hide()
+                            onClose()
+                        }
+                        .align(Alignment.CenterStart),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = AppIcons.ArrowBack,
+                        contentDescription = "返回",
+                        tint = EmeraldTokens.TextPrimary,
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+                Text(
+                    text = "自动忽略规则",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = EmeraldTokens.TextPrimary,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+                TextButton(
+                    onClick = {
+                        onSaveSettings(
+                            settings.copy(
+                                enableAutoIgnore = true,
+                                autoIgnoreKeywords = defaultAutoIgnoreKeywords()
+                            )
+                        )
+                    },
+                    modifier = Modifier.align(Alignment.CenterEnd)
+                ) {
+                    Text(
+                        text = "恢复默认",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = EmeraldTokens.AccentBlue
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                // Card 1: Master switch with generous spacing
+                GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 20.dp)
+                        ) {
+                            Text(
+                                text = "启用自动忽略",
+                                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
+                                fontWeight = FontWeight.SemiBold,
+                                color = EmeraldTokens.TextPrimary
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "通知、无障碍与截屏命中下方词条时静默跳过，不记入账单",
+                                style = MaterialTheme.typography.labelSmall.copy(lineHeight = 16.sp),
+                                color = EmeraldTokens.TextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = enabled,
+                            onCheckedChange = { onSaveSettings(settings.copy(enableAutoIgnore = it)) }
+                        )
+                    }
+                }
+
+                // Card 2: Sleek add-keyword input bar
+                GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 16.dp) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp)
+                        ) {
+                            if (inputText.isEmpty()) {
+                                Text(
+                                    text = "输入忽略关键词（如：标普500、定投）",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = EmeraldTokens.TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            BasicTextField(
+                                value = inputText,
+                                onValueChange = { inputText = it },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    color = EmeraldTokens.TextPrimary
+                                ),
+                                cursorBrush = SolidColor(EmeraldTokens.CharcoalTop),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                keyboardActions = KeyboardActions(onDone = { addFromInput() }),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        val canAdd = inputText.trim().isNotEmpty()
+                        Box(
+                            modifier = Modifier
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(
+                                    if (canAdd) EmeraldTokens.CharcoalTop
+                                    else EmeraldTokens.CharcoalTop.copy(alpha = 0.25f)
+                                )
+                                .clickable(enabled = canAdd) { addFromInput() }
+                                .padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "添加",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
+
+                // Card 3: Active keywords chip cloud
+                GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "已生效词条",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = EmeraldTokens.TextPrimary
+                            )
+                            Text(
+                                text = "${keywords.size} 条",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = EmeraldTokens.TextSecondary
+                            )
+                        }
+
+                        if (keywords.isEmpty()) {
+                            Text(
+                                text = "暂无忽略词条，可在上方输入添加，或点右上角恢复默认",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = EmeraldTokens.TextMuted,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        } else {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                for (kw in keywords) {
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(EmeraldTokens.TagBg)
+                                            .clickable {
+                                                onSaveSettings(settings.copy(autoIgnoreKeywords = keywords - kw))
+                                            }
+                                            .padding(start = 12.dp, end = 9.dp, top = 7.dp, bottom = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = kw,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = EmeraldTokens.TextPrimary
+                                        )
+                                        Icon(
+                                            imageVector = AppIcons.Close,
+                                            contentDescription = "删除 $kw",
+                                            tint = EmeraldTokens.TextMuted,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

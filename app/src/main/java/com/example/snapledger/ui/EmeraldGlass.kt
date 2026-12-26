@@ -6,9 +6,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -22,8 +24,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -35,6 +35,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,11 +43,15 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
+import kotlin.math.exp
 import kotlinx.coroutines.launch
 
 object EmeraldTokens {
@@ -88,25 +93,35 @@ fun EmeraldBackdrop(
     )
 }
 
+private val HeroBgBrush = Brush.linearGradient(listOf(EmeraldTokens.CharcoalTop, EmeraldTokens.CharcoalBottom))
+private val HeroRimBrush = Brush.linearGradient(listOf(Color(0x36FFFFFF), Color(0x06FFFFFF)))
+private val CardRimBrush = Brush.linearGradient(listOf(Color(0xFFFFFFFF), Color(0x0E0F172A)))
+private val ScrollTopBorderBrush = Brush.linearGradient(listOf(Color.White, Color(0x220F172A)))
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GlassCard(
     modifier: Modifier = Modifier,
     hero: Boolean = false,
     cornerRadius: Dp = 20.dp,
     onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
-    val shape: Shape = RoundedCornerShape(cornerRadius)
+    val shape: Shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
     val bgModifier = if (hero) {
-        Modifier.background(Brush.linearGradient(listOf(EmeraldTokens.CharcoalTop, EmeraldTokens.CharcoalBottom)))
+        Modifier.background(HeroBgBrush)
     } else {
         Modifier.background(EmeraldTokens.WhiteCard)
     }
-    // Subtle diagonal top-left specular rim for floating 3D depth
-    val rimBrush = if (hero) {
-        Brush.linearGradient(listOf(Color(0x36FFFFFF), Color(0x06FFFFFF)))
-    } else {
-        Brush.linearGradient(listOf(Color(0xFFFFFFFF), Color(0x0E0F172A)))
+    val rimBrush = if (hero) HeroRimBrush else CardRimBrush
+    val clickModifier = when {
+        onLongClick != null -> Modifier.combinedClickable(
+            onClick = { onClick?.invoke() },
+            onLongClick = onLongClick
+        )
+        onClick != null -> Modifier.clickable(onClick = onClick)
+        else -> Modifier
     }
     Box(
         modifier = modifier
@@ -119,7 +134,7 @@ fun GlassCard(
             .clip(shape)
             .then(bgModifier)
             .border(0.8.dp, rimBrush, shape)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+            .then(clickModifier),
         content = content
     )
 }
@@ -208,17 +223,21 @@ fun ScrollToTopButton(
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
     var isScrollingTowardTop by remember { mutableStateOf(false) }
+    var isAutoScrollingToTop by remember { mutableStateOf(false) }
 
     LaunchedEffect(listState) {
         var prevIndex = listState.firstVisibleItemIndex
         var prevOffset = listState.firstVisibleItemScrollOffset
         snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
             .collect { (index, offset) ->
-                if (index != prevIndex) {
-                    isScrollingTowardTop = index < prevIndex
-                } else if (offset != prevOffset) {
-                    isScrollingTowardTop = offset < prevOffset
+                if (!isAutoScrollingToTop) {
+                    if (index != prevIndex) {
+                        isScrollingTowardTop = index < prevIndex
+                    } else if (offset != prevOffset) {
+                        isScrollingTowardTop = offset < prevOffset
+                    }
                 }
                 prevIndex = index
                 prevOffset = offset
@@ -227,6 +246,7 @@ fun ScrollToTopButton(
 
     val visible by remember(listState) {
         derivedStateOf {
+            if (isAutoScrollingToTop) return@derivedStateOf false
             val awayFromTop = listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 120
             awayFromTop && (!listState.isScrollInProgress || isScrollingTowardTop)
         }
@@ -249,20 +269,80 @@ fun ScrollToTopButton(
                 )
                 .clip(CircleShape)
                 .background(Color(0xF5FFFFFF))
-                .border(
-                    0.8.dp,
-                    Brush.linearGradient(listOf(Color.White, Color(0x220F172A))),
-                    CircleShape
-                )
-                .clickable { scope.launch { listState.animateScrollToItem(0) } },
+                .border(0.8.dp, ScrollTopBorderBrush, CircleShape)
+                .clickable {
+                    if (isAutoScrollingToTop) return@clickable
+                    scope.launch {
+                        isAutoScrollingToTop = true
+                        try {
+                            smoothScrollToTop(listState, density)
+                        } finally {
+                            isAutoScrollingToTop = false
+                        }
+                    }
+                },
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = Icons.Rounded.KeyboardArrowUp,
+                imageVector = AppIcons.KeyboardArrowUp,
                 contentDescription = "回到顶部",
                 tint = Color(0xFF525A69),
                 modifier = Modifier.size(18.dp)
             )
         }
+    }
+}
+
+/**
+ * Single velocity-continuous decelerating glide to index 0, avoiding LazyListState.animateScrollToItem's
+ * 2-phase ItemFoundInScroll cancellation/restart stutter on heterogeneous header heights.
+ */
+private suspend fun smoothScrollToTop(listState: LazyListState, density: Density) {
+    if (listState.firstVisibleItemIndex > 14) {
+        listState.scrollToItem(10)
+    }
+
+    val minSpeedPxPerSec = with(density) { 420.dp.toPx() }
+    val maxSpeedPxPerSec = with(density) { 6400.dp.toPx() }
+    val defaultItemHeightPx = with(density) { 84.dp.toPx() }
+
+    listState.scroll {
+        var lastFrameNanos = withFrameNanos { it }
+        var currentSpeed = 0f
+        var stalledFrames = 0
+
+        while (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+            val frameNanos = withFrameNanos { it }
+            val dt = ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.004f, 0.032f)
+            lastFrameNanos = frameNanos
+
+            val idx = listState.firstVisibleItemIndex
+            val off = listState.firstVisibleItemScrollOffset
+            val visibleItems = listState.layoutInfo.visibleItemsInfo
+            val avgHeight = if (visibleItems.isNotEmpty()) {
+                visibleItems.sumOf { it.size }.toFloat() / visibleItems.size
+            } else {
+                defaultItemHeightPx
+            }
+            val remainingPx = if (idx == 0) off.toFloat() else idx * avgHeight + off
+            if (remainingPx <= 0.5f) break
+
+            val targetSpeed = (remainingPx * 11f).coerceIn(minSpeedPxPerSec, maxSpeedPxPerSec)
+            val blend = 1f - exp(-22f * dt)
+            currentSpeed += (targetSpeed - currentSpeed) * blend
+
+            val step = (currentSpeed * dt).coerceAtMost(remainingPx)
+            val consumed = scrollBy(-step)
+            if (abs(consumed) < 0.5f) {
+                stalledFrames++
+                if (stalledFrames >= 2) break
+            } else {
+                stalledFrames = 0
+            }
+        }
+    }
+
+    if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+        listState.scrollToItem(0, 0)
     }
 }

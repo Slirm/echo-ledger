@@ -13,6 +13,7 @@ data class UpsertResult(
 
 object BillDeduplicator {
     const val DEDUP_WINDOW_MS = 120_000L
+    const val DETAIL_ENRICH_WINDOW_MS = 180_000L
 
     /**
      * Pure merge decision:
@@ -58,32 +59,53 @@ object BillDeduplicator {
     }
 
     private fun mergePair(target: Bill, incoming: Bill): Bill {
+        val targetSpec = merchantSpecificity(target.merchant, target.payMethod)
+        val incomingSpec = merchantSpecificity(incoming.merchant, incoming.payMethod)
+        val incomingMoreSpecific = incomingSpec > targetSpec
         val incomingStrictlyRicher = incoming.source.richness > target.source.richness || target.isDraft
         val incomingUpgradesSameRichness = incoming.source.richness == target.source.richness &&
-            isConcreteMerchant(incoming.merchant, incoming.payMethod) &&
-            (!isConcreteMerchant(target.merchant, target.payMethod) ||
-                (incoming.merchant.length > target.merchant.length && incoming.merchant.contains(target.merchant)))
+            incomingSpec > 0 &&
+            (targetSpec == 0 ||
+                incomingMoreSpecific ||
+                (incomingSpec == targetSpec &&
+                    incoming.merchant.length > target.merchant.length &&
+                    incoming.merchant.contains(target.merchant)))
         val preferIncoming = incomingStrictlyRicher || incomingUpgradesSameRichness
+        val preferDetailFields = preferIncoming || incomingMoreSpecific
 
         val mergedMerchant = when {
-            preferIncoming && isConcreteMerchant(incoming.merchant, incoming.payMethod) -> incoming.merchant
-            isConcreteMerchant(target.merchant, target.payMethod) -> target.merchant
+            incomingMoreSpecific -> incoming.merchant
+            preferIncoming && incomingSpec >= targetSpec && incomingSpec > 0 -> incoming.merchant
+            incomingSpec == targetSpec && incomingSpec > 0 &&
+                incoming.merchant.length > target.merchant.length &&
+                incoming.merchant.contains(target.merchant) -> incoming.merchant
+            targetSpec > 0 -> target.merchant
             incoming.merchant.isNotBlank() -> incoming.merchant
             else -> target.merchant
         }
         val mergedSummary = when {
-            preferIncoming && isConcreteSummary(incoming.summary) && !incoming.isDraft -> incoming.summary
-            isConcreteSummary(target.summary) -> target.summary
-            incoming.summary.isNotBlank() -> incoming.summary
-            else -> target.summary
+            preferDetailFields && isConcreteSummary(incoming.summary) && !incoming.isDraft ->
+                if (isEnhancedPlatformMerchant(mergedMerchant) && isRedundantSummaryForMerchant(mergedMerchant, incoming.summary)) ""
+                else incoming.summary
+            isConcreteSummary(target.summary) ->
+                if (isEnhancedPlatformMerchant(mergedMerchant) && isRedundantSummaryForMerchant(mergedMerchant, target.summary)) ""
+                else target.summary
+            incoming.summary.isNotBlank() && isConcreteSummary(incoming.summary) ->
+                if (isEnhancedPlatformMerchant(mergedMerchant) && isRedundantSummaryForMerchant(mergedMerchant, incoming.summary)) ""
+                else incoming.summary
+            else -> ""
         }
         val mergedCategory = when {
             preferIncoming && incoming.category != "其他" -> incoming.category
+            incomingMoreSpecific && target.category in setOf("", "其他", "购物") &&
+                incoming.category.isNotBlank() && incoming.category != "其他" -> incoming.category
             target.category != "其他" -> target.category
             else -> incoming.category
         }
         val mergedPayMethod = mergePayMethod(target.payMethod, incoming.payMethod)
         val mergedSource = if (incoming.source.richness >= target.source.richness) incoming.source else target.source
+        val preferIncomingTime = preferIncoming ||
+            (incomingMoreSpecific && LocalRegexParser.extractTransactionId(incoming.rawText) != null)
 
         return target.copy(
             merchant = mergedMerchant,
@@ -91,18 +113,140 @@ object BillDeduplicator {
             category = mergedCategory,
             payMethod = mergedPayMethod,
             source = mergedSource,
-            occurredAt = if (preferIncoming) incoming.occurredAt else target.occurredAt,
-            rawText = if (preferIncoming && incoming.rawText.isNotBlank()) incoming.rawText else target.rawText,
+            occurredAt = if (preferIncomingTime) incoming.occurredAt else target.occurredAt,
+            rawText = if (preferDetailFields && incoming.rawText.isNotBlank()) incoming.rawText else target.rawText,
             isDraft = target.isDraft && incoming.isDraft
         )
     }
 
+    internal fun merchantSpecificity(merchant: String, payMethod: String): Int = when {
+        LocalRegexParser.isGenericPaymentTitle(merchant, payMethod) -> 0
+        LocalRegexParser.normalizePlatformName(merchant) != null -> 1
+        else -> 2
+    }
+
     private fun isConcreteMerchant(merchant: String, payMethod: String): Boolean =
-        merchant.isNotBlank() && merchant != "未知商户" && merchant != "待 AI 精修" && merchant != payMethod
+        merchantSpecificity(merchant, payMethod) > 0
+
+    private fun isEnhancedPlatformMerchant(merchant: String): Boolean =
+        merchant.contains(" · ")
+
+    private fun isRedundantSummaryForMerchant(merchant: String, summary: String): Boolean {
+        val s = summary.trim()
+        if (s.isEmpty() || !isConcreteSummary(s)) return true
+        val tail = merchant.substringAfter(" · ", missingDelimiterValue = "").trim()
+        return tail.length >= 2 && s.contains(tail, ignoreCase = true)
+    }
 
     private fun isConcreteSummary(summary: String): Boolean =
-        summary.isNotBlank() && summary != "本地 OCR 识别" && !summary.startsWith("离线草稿")
+        summary.isNotBlank() &&
+            summary != "本地 OCR 识别" &&
+            summary != "支付成功页自动识别" &&
+            summary != "账单详情自动识别" &&
+            !summary.startsWith("离线草稿")
 
+    /**
+     * Pure target selection for silent detail-page enrichment (never creates a new bill):
+     * - Requires detailBill to have a strictly more specific merchant than the existing record.
+     * - Never overwrites MANUAL bills or records with a different transaction ID.
+     * - Prefers exact transaction ID match; otherwise requires an unambiguous single match
+     *   within ±3 minutes of the detail bill's actual payment timestamp.
+     */
+    fun selectEnrichableTarget(detailBill: Bill, candidates: List<Bill>): Bill? {
+        val detailSpec = merchantSpecificity(detailBill.merchant, detailBill.payMethod)
+        if (detailSpec <= 0) return null
+
+        val detailTxId = LocalRegexParser.extractTransactionId(detailBill.rawText)
+        val eligible = candidates.filter { existing ->
+            if (existing.source == BillSource.MANUAL) return@filter false
+            if (existing.amountCent != detailBill.amountCent || existing.type != detailBill.type) return@filter false
+            val existingTxId = LocalRegexParser.extractTransactionId(existing.rawText)
+            if (detailTxId != null && existingTxId != null && detailTxId != existingTxId) return@filter false
+            merchantSpecificity(existing.merchant, existing.payMethod) < detailSpec
+        }
+        if (eligible.isEmpty()) return null
+
+        if (detailTxId != null) {
+            val byTx = eligible.filter { it.rawText.contains(detailTxId) }
+            if (byTx.size == 1) return byTx.first()
+        }
+
+        val inWindow = eligible.filter {
+            abs(it.occurredAt - detailBill.occurredAt) <= DETAIL_ENRICH_WINDOW_MS
+        }
+        return inWindow.singleOrNull()
+    }
+
+    fun buildEnrichedBill(
+        target: Bill,
+        detailBill: Bill,
+        ruleLookup: (String) -> String? = { null }
+    ): Bill {
+        val mergedSummary = when {
+            isEnhancedPlatformMerchant(detailBill.merchant) &&
+                isRedundantSummaryForMerchant(detailBill.merchant, target.summary) -> ""
+            isConcreteSummary(detailBill.summary) && !isConcreteSummary(target.summary) -> detailBill.summary
+            !isConcreteSummary(target.summary) -> ""
+            else -> target.summary
+        }
+        val ruleCat = ruleLookup(detailBill.merchant)?.takeIf { it.isNotBlank() }
+        val mergedCategory = when {
+            ruleCat != null -> ruleCat
+            target.category in setOf("", "其他", "购物") &&
+                detailBill.category.isNotBlank() &&
+                detailBill.category != "其他" -> detailBill.category
+            else -> target.category
+        }
+        return target.copy(
+            merchant = detailBill.merchant,
+            summary = mergedSummary,
+            category = mergedCategory,
+            payMethod = mergePayMethod(target.payMethod, detailBill.payMethod),
+            occurredAt = detailBill.occurredAt,
+            rawText = detailBill.rawText.ifBlank { target.rawText },
+            isDraft = false
+        )
+    }
+
+    @Synchronized
+    fun enrichExistingFromDetail(
+        db: LedgerDb,
+        detailBill: Bill,
+        ruleLookup: (String) -> String? = db::getMerchantRule
+    ): Bill? {
+        if (merchantSpecificity(detailBill.merchant, detailBill.payMethod) <= 0) return null
+
+        val detailTxId = LocalRegexParser.extractTransactionId(detailBill.rawText)
+        val candidates = buildList {
+            if (detailTxId != null) {
+                val all = db.billsFlow.value.ifEmpty { db.getAllBills() }
+                addAll(
+                    all.filter {
+                        it.amountCent == detailBill.amountCent &&
+                            it.type == detailBill.type &&
+                            it.rawText.contains(detailTxId)
+                    }
+                )
+            }
+            val recent = db.findRecentByAmountAndType(
+                amountCent = detailBill.amountCent,
+                type = detailBill.type,
+                fromMillis = detailBill.occurredAt - DETAIL_ENRICH_WINDOW_MS,
+                toMillis = detailBill.occurredAt + DETAIL_ENRICH_WINDOW_MS
+            )
+            for (r in recent) {
+                if (none { it.id == r.id }) add(r)
+            }
+        }
+
+        val target = selectEnrichableTarget(detailBill, candidates) ?: return null
+        val updated = buildEnrichedBill(target, detailBill, ruleLookup)
+        if (updated == target) return null
+        db.updateBill(updated)
+        return updated
+    }
+
+    @Synchronized
     fun upsert(db: LedgerDb, incoming: Bill, replaceDraftId: Long? = null): UpsertResult {
         if (replaceDraftId != null) {
             val draft = db.getBill(replaceDraftId)

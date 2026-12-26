@@ -54,13 +54,6 @@ data class PendingTask(
     val retryCount: Int = 0
 )
 
-data class SavingsGoal(
-    val id: Long,
-    val title: String,
-    val targetCent: Long,
-    val savedCent: Long
-)
-
 enum class RecurringCycle(val label: String) {
     DAILY("天"),
     WEEKLY("周"),
@@ -139,7 +132,6 @@ data class AppSettings(
     val enableSound: Boolean = false,
     val hideFromRecents: Boolean = true,
     val monthlyBudgetCent: Long = 500_000L,
-    val goals: List<SavingsGoal> = defaultGoals(),
     val recurringBills: List<RecurringBill> = defaultRecurringBills(),
     val enableAutoIgnore: Boolean = true,
     val autoIgnoreKeywords: List<String> = defaultAutoIgnoreKeywords(),
@@ -180,9 +172,7 @@ fun matchMerchantRule(merchant: String, rules: List<MerchantRule>): String? {
 }
 
 fun defaultAutoIgnoreKeywords(): List<String> = listOf(
-    "蚂蚁财富", "基金销售", "基金定投", "定投", "基金份额", "基金申购",
-    "投资理财", "余额宝转入", "零钱通转入", "理财通",
-    "信用卡还款", "花呗还款", "还花呗"
+    "蚂蚁财富", "花呗还款", "余额宝转入"
 )
 
 val DEFAULT_CATEGORIES = listOf(
@@ -193,51 +183,11 @@ val INCOME_CATEGORIES = listOf(
     "工资", "奖金", "副业", "投资", "其它收入"
 )
 
-fun defaultGoals(): List<SavingsGoal> = listOf(
-    SavingsGoal(1L, "应急备用金", 5_000_000L, 1_800_000L),
-    SavingsGoal(2L, "年度旅行基金", 1_000_000L, 350_000L)
-)
-
 fun defaultRecurringBills(): List<RecurringBill> = listOf(
     RecurringBill(1L, "每月工资", 1_000_000L, "工资", BillType.INCOME, 15, "", enabled = false, note = "每月工资"),
     RecurringBill(2L, "每月房租", 150_000L, "住房", BillType.EXPENSE, 10, "", enabled = false, note = "每月房租", includeInBudget = false),
     RecurringBill(3L, "手机话费", 6_000L, "通讯", BillType.EXPENSE, 1, "", enabled = false, note = "手机话费")
 )
-
-fun serializeGoals(goals: List<SavingsGoal>): String {
-    val arr = JSONArray()
-    for (g in goals) {
-        arr.put(
-            JSONObject().apply {
-                put("id", g.id)
-                put("title", g.title)
-                put("targetCent", g.targetCent)
-                put("savedCent", g.savedCent)
-            }
-        )
-    }
-    return arr.toString()
-}
-
-fun parseGoals(raw: String?): List<SavingsGoal> {
-    if (raw.isNullOrBlank()) return defaultGoals()
-    return runCatching {
-        val arr = JSONArray(raw)
-        buildList {
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                add(
-                    SavingsGoal(
-                        id = o.optLong("id", i + 1L),
-                        title = o.optString("title", "攒钱目标"),
-                        targetCent = o.optLong("targetCent", 100_000L).coerceAtLeast(100L),
-                        savedCent = o.optLong("savedCent", 0L).coerceAtLeast(0L)
-                    )
-                )
-            }
-        }
-    }.getOrElse { defaultGoals() }
-}
 
 fun serializeRecurringBills(list: List<RecurringBill>): String {
     val arr = JSONArray()

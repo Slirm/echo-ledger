@@ -4,12 +4,41 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import com.example.snapledger.SnapLedgerApp
+import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillSource
 import com.example.snapledger.data.PendingTask
 import com.example.snapledger.notification.BillNotifier
 import com.example.snapledger.worker.AiParseWorker
 
 object BillPipeline {
+
+    /**
+     * Silently enriches an existing generic bill when the user views a single Alipay/WeChat
+     * bill detail page. Never inserts a new bill and never triggers any floating banner/notification.
+     */
+    fun tryEnrichExistingFromDetailScreen(
+        rawText: String,
+        sourceApp: String,
+        occurredAt: Long = System.currentTimeMillis()
+    ): Bill? {
+        val settings = SnapLedgerApp.settings.current()
+        val ignoredKw = LocalRegexParser.matchIgnoreKeyword(
+            rawText = rawText,
+            keywords = settings.autoIgnoreKeywords,
+            enabled = settings.enableAutoIgnore
+        )
+        if (ignoredKw != null) return null
+
+        val db = SnapLedgerApp.db
+        val detailBill = LiveScreenBillParser.parseAccessibilityBillDetail(
+            text = rawText,
+            sourceApp = sourceApp,
+            occurredAt = occurredAt,
+            ruleLookup = db::getMerchantRule
+        ) ?: return null
+
+        return BillDeduplicator.enrichExistingFromDetail(db, detailBill, db::getMerchantRule)
+    }
 
     fun processLiveScreenText(
         context: Context,
@@ -30,7 +59,7 @@ object BillPipeline {
         }
 
         val db = SnapLedgerApp.db
-        val bill = LocalRegexParser.parseLiveScreenBill(rawText, sourceApp, occurredAt, db::getMerchantRule)
+        val bill = LiveScreenBillParser.parseLiveScreenBill(rawText, sourceApp, occurredAt, db::getMerchantRule)
             ?: return false
         val hasConcreteMerchant = bill.merchant.isNotBlank() &&
             bill.merchant != bill.payMethod &&

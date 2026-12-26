@@ -30,9 +30,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CalendarToday
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -78,6 +75,25 @@ import java.util.Locale
 
 private val DATE_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM月dd日 HH:mm")
 private val TIME_ONLY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val AUTO_PLACEHOLDER_SUMMARIES = setOf(
+    "支付成功页自动识别",
+    "账单详情自动识别",
+    "本地 OCR 识别",
+    "微信支付转账",
+    "微信零钱入账"
+)
+
+internal fun shouldAppendSummaryToNote(merchant: String, summary: String): Boolean {
+    val s = summary.trim()
+    val m = merchant.trim()
+    if (s.isEmpty() || s == m || s in AUTO_PLACEHOLDER_SUMMARIES || s.startsWith("离线草稿")) return false
+    if (m.contains(" · ")) {
+        val tail = m.substringAfter(" · ").trim()
+        if (tail.length >= 2 && s.contains(tail, ignoreCase = true)) return false
+    }
+    if (m.length >= 2 && s.contains(m, ignoreCase = true)) return false
+    return true
+}
 
 @Composable
 fun RecordBillScreen(
@@ -98,7 +114,7 @@ fun RecordBillScreen(
         mutableStateOf(
             when {
                 initial == null -> ""
-                initial.summary.isNotBlank() && initial.summary != initial.merchant -> "${initial.merchant} ${initial.summary}"
+                shouldAppendSummaryToNote(initial.merchant, initial.summary) -> "${initial.merchant} ${initial.summary}"
                 else -> initial.merchant
             }
         )
@@ -186,7 +202,7 @@ fun RecordBillScreen(
                         modifier = Modifier.align(Alignment.CenterStart)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Close,
+                            imageVector = AppIcons.Close,
                             contentDescription = "关闭",
                             tint = EmeraldTokens.TextPrimary
                         )
@@ -227,7 +243,7 @@ fun RecordBillScreen(
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.CalendarToday,
+                                imageVector = AppIcons.CalendarToday,
                                 contentDescription = "选择时间",
                                 tint = EmeraldTokens.TextSecondary,
                                 modifier = Modifier.size(13.dp)

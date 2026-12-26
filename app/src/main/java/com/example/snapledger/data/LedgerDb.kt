@@ -22,9 +22,8 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
     private val _merchantRules = MutableStateFlow<List<MerchantRule>>(emptyList())
     val merchantRulesFlow: StateFlow<List<MerchantRule>> = _merchantRules.asStateFlow()
 
-    init {
-        refreshFlows()
-    }
+    @Volatile
+    private var rulesLoaded = false
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -84,18 +83,18 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
 
     fun insertBill(bill: Bill): Long = synchronized(lock) {
         val id = writableDatabase.insert("bills", null, bill.toContentValues())
-        refreshFlowsLocked()
+        refreshBillsLocked()
         id
     }
 
     fun updateBill(bill: Bill): Unit = synchronized(lock) {
         writableDatabase.update("bills", bill.toContentValues(), "id = ?", arrayOf(bill.id.toString()))
-        refreshFlowsLocked()
+        refreshBillsLocked()
     }
 
     fun deleteBill(id: Long): Int = synchronized(lock) {
         val deleted = writableDatabase.delete("bills", "id = ?", arrayOf(id.toString()))
-        refreshFlowsLocked()
+        refreshBillsLocked()
         deleted
     }
 
@@ -139,7 +138,7 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
             put("retry_count", task.retryCount)
         }
         val id = writableDatabase.insert("pending_tasks", null, cv)
-        refreshFlowsLocked()
+        refreshPendingCountLocked()
         id
     }
 
@@ -166,7 +165,7 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
 
     fun deleteTask(id: Long): Unit = synchronized(lock) {
         writableDatabase.delete("pending_tasks", "id = ?", arrayOf(id.toString()))
-        refreshFlowsLocked()
+        refreshPendingCountLocked()
     }
 
     fun incrementTaskRetry(id: Long): Unit = synchronized(lock) {
@@ -218,6 +217,7 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
     }
 
     fun getMerchantRule(merchant: String): String? = synchronized(lock) {
+        if (!rulesLoaded) refreshRulesLocked()
         matchMerchantRule(merchant, _merchantRules.value)
     }
 
@@ -259,24 +259,30 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
         } finally {
             db.endTransaction()
         }
-        refreshFlowsLocked()
+        refreshBillsLocked()
+        refreshRulesLocked()
         added
     }
 
     fun refreshFlows(): Unit = synchronized(lock) {
-        refreshFlowsLocked()
+        refreshBillsLocked()
+        refreshPendingCountLocked()
+        refreshRulesLocked()
     }
 
-    private fun refreshFlowsLocked() {
+    private fun refreshBillsLocked() {
         _bills.value = queryAllBillsLocked()
+    }
+
+    private fun refreshPendingCountLocked() {
         _pendingCount.value = readableDatabase.rawQuery("SELECT COUNT(*) FROM pending_tasks", null).use { c ->
             if (c.moveToFirst()) c.getInt(0) else 0
         }
-        refreshRulesLocked()
     }
 
     private fun refreshRulesLocked() {
         _merchantRules.value = queryAllMerchantRulesLocked()
+        rulesLoaded = true
     }
 
     private fun queryAllMerchantRulesLocked(): List<MerchantRule> =

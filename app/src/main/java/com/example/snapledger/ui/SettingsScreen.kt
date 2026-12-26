@@ -1,7 +1,7 @@
 package com.example.snapledger.ui
 
 import android.Manifest
-import android.app.AppOpsManager
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -9,8 +9,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
-import android.os.Process
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -18,8 +18,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -32,7 +30,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -69,9 +66,9 @@ import com.example.snapledger.data.BackupCodec
 import com.example.snapledger.data.BillSource
 import com.example.snapledger.data.BillType
 import com.example.snapledger.data.OpenAiBillClient
-import com.example.snapledger.data.defaultAutoIgnoreKeywords
 import com.example.snapledger.data.formatCent
 import com.example.snapledger.domain.BillPipeline
+import com.example.snapledger.notification.BillNotifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -85,11 +82,16 @@ fun SettingsScreen(
     onOpenCategoriesScreen: () -> Unit,
     onOpenRecurringScreen: () -> Unit,
     onOpenMerchantRulesScreen: () -> Unit,
+    onOpenAutoIgnoreScreen: () -> Unit,
     contentPadding: PaddingValues
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+
+    fun showTip(msg: String) {
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+    }
 
     var resumeTick by remember { mutableIntStateOf(0) }
     DisposableEffect(lifecycleOwner) {
@@ -102,16 +104,13 @@ fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    var statusMessage by remember { mutableStateOf("") }
     var showAiConfigDialog by remember { mutableStateOf(false) }
     var showDebugDialog by remember { mutableStateOf(false) }
-    var showIgnoreRulesDialog by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         resumeTick++
-        statusMessage = "权限状态已更新"
     }
 
     val pickTestImageLauncher = rememberLauncherForActivityResult(
@@ -120,7 +119,7 @@ fun SettingsScreen(
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
                 val res = BillPipeline.processImageUri(context, uri, BillSource.SHARE)
-                withContext(Dispatchers.Main) { statusMessage = "图片识别：$res" }
+                withContext(Dispatchers.Main) { showTip("图片识别：$res") }
             }
         }
     }
@@ -134,7 +133,7 @@ fun SettingsScreen(
                 val ok = runCatching {
                     context.contentResolver.openOutputStream(uri)?.use { it.write(csv.toByteArray(Charsets.UTF_8)) }
                 }.isSuccess
-                withContext(Dispatchers.Main) { statusMessage = if (ok) "CSV 导出成功" else "CSV 导出失败" }
+                withContext(Dispatchers.Main) { showTip(if (ok) "CSV 导出成功" else "CSV 导出失败") }
             }
         }
     }
@@ -145,13 +144,14 @@ fun SettingsScreen(
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
                 val json = BackupCodec.exportJson(
-                    SnapLedgerApp.db.getAllBills(),
-                    SnapLedgerApp.db.getAllMerchantRules()
+                    bills = SnapLedgerApp.db.getAllBills(),
+                    rules = SnapLedgerApp.db.getAllMerchantRules(),
+                    settings = SnapLedgerApp.settings.current()
                 )
                 val ok = runCatching {
                     context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
                 }.isSuccess
-                withContext(Dispatchers.Main) { statusMessage = if (ok) "JSON 全量备份成功" else "JSON 备份失败" }
+                withContext(Dispatchers.Main) { showTip(if (ok) "JSON 全量备份成功（含规则与设置）" else "JSON 备份失败") }
             }
         }
     }
@@ -164,31 +164,33 @@ fun SettingsScreen(
                 val msg = runCatching {
                     val raw = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
                         ?: error("无法读取文件")
-                    val (bills, rules) = BackupCodec.parseJson(raw)
-                    val added = SnapLedgerApp.db.importBackup(bills, rules)
-                    "导入完成：新增 $added 条账单"
+                    val payload = BackupCodec.parseFullBackup(raw, SnapLedgerApp.settings.current())
+                    val added = SnapLedgerApp.db.importBackup(payload.bills, payload.merchantRules)
+                    if (payload.settings != null) {
+                        SnapLedgerApp.settings.save(payload.settings)
+                        "导入完成：新增 $added 条账单并恢复配置"
+                    } else {
+                        "导入完成：新增 $added 条账单"
+                    }
                 }.getOrElse { "导入失败：${it.message}" }
-                withContext(Dispatchers.Main) { statusMessage = msg }
+                withContext(Dispatchers.Main) { showTip(msg) }
             }
         }
     }
 
-    val hasAccessibility = remember(resumeTick, statusMessage) {
+    val hasAccessibility = remember(resumeTick) {
         PaymentAccessibilityService.isEnabled(context)
     }
-    val hasNotifListener = remember(resumeTick, statusMessage) {
+    val hasNotifListener = remember(resumeTick) {
         isNotificationListenerEnabled(context)
     }
-    val hasPostNotif = remember(resumeTick, statusMessage) {
-        val baseGranted = (Build.VERSION.SDK_INT < 33 ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) &&
-            NotificationManagerCompat.from(context).areNotificationsEnabled()
-        baseGranted && isFloatingNotificationAllowed(context)
+    val hasPostNotif = remember(resumeTick) {
+        isTopBannerNotificationReady(context)
     }
-    val hasImagePerm = remember(resumeTick, statusMessage) {
+    val hasImagePerm = remember(resumeTick) {
         hasMediaImagePermission(context)
     }
-    val ignoringBattery = remember(resumeTick, statusMessage) {
+    val ignoringBattery = remember(resumeTick) {
         context.getSystemService(PowerManager::class.java)
             ?.isIgnoringBatteryOptimizations(context.packageName) == true
     }
@@ -218,17 +220,6 @@ fun SettingsScreen(
             color = EmeraldTokens.TextPrimary,
             modifier = Modifier.padding(start = 4.dp, bottom = 2.dp)
         )
-
-        if (statusMessage.isNotBlank()) {
-            GlassCard(modifier = Modifier.fillMaxWidth(), hero = true, cornerRadius = 14.dp) {
-                Text(
-                    text = statusMessage,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = EmeraldTokens.OnHeroPrimary
-                )
-            }
-        }
 
         // Section 1: Finance (Budget + Categories)
         SectionTitle("财务")
@@ -270,7 +261,7 @@ fun SettingsScreen(
                     title = "自动忽略规则",
                     subtitle = "跳过定投、理财、还款",
                     value = if (!settings.enableAutoIgnore) "已关闭" else "${settings.autoIgnoreKeywords.size} 条",
-                    onClick = { showIgnoreRulesDialog = true }
+                    onClick = onOpenAutoIgnoreScreen
                 )
             }
         }
@@ -359,7 +350,7 @@ fun SettingsScreen(
                 SettingNavRow(
                     title = "小米后台自启动",
                     subtitle = "防止划掉后台关闭服务",
-                    value = "去开启",
+                    value = "",
                     onClick = { openXiaomiAutoStartSettings(context) }
                 )
                 RowDivider()
@@ -455,15 +446,15 @@ fun SettingsScreen(
                         val draft = settings.copy(apiBaseUrl = baseUrl, apiKey = apiKey, modelName = modelName)
                         onSaveSettings(draft)
                         showAiConfigDialog = false
-                        statusMessage = "正在测试 API 连通性…"
+                        showTip("正在测试 API 连通性…")
                         scope.launch {
                             val res = OpenAiBillClient.testConnection(draft)
-                            statusMessage = res.fold(onSuccess = { it }, onFailure = { "连接失败：${it.message}" })
+                            showTip(res.fold(onSuccess = { it }, onFailure = { "连接失败：${it.message}" }))
                         }
                     }) { Text("测连通", color = EmeraldTokens.AccentBlue) }
                     TextButton(onClick = {
                         onSaveSettings(settings.copy(apiBaseUrl = baseUrl, apiKey = apiKey, modelName = modelName))
-                        statusMessage = "AI 配置已保存"
+                        showTip("AI 配置已保存")
                         showAiConfigDialog = false
                     }) { Text("保存", color = EmeraldTokens.TextPrimary, fontWeight = FontWeight.Bold) }
                 }
@@ -517,7 +508,7 @@ fun SettingsScreen(
                         showDebugDialog = false
                         scope.launch(Dispatchers.IO) {
                             val res = BillPipeline.processNotificationText(context, simText, "com.tencent.mm")
-                            withContext(Dispatchers.Main) { statusMessage = "模拟通知：$res" }
+                            withContext(Dispatchers.Main) { showTip("模拟通知：$res") }
                         }
                     }) { Text("模拟入账", color = EmeraldTokens.TextPrimary, fontWeight = FontWeight.Bold) }
                 }
@@ -527,155 +518,6 @@ fun SettingsScreen(
             }
         )
     }
-
-    if (showIgnoreRulesDialog) {
-        AutoIgnoreRulesDialog(
-            initialEnabled = settings.enableAutoIgnore,
-            initialKeywords = settings.autoIgnoreKeywords,
-            onDismiss = { showIgnoreRulesDialog = false },
-            onSave = { enabled, keywords ->
-                onSaveSettings(
-                    settings.copy(
-                        enableAutoIgnore = enabled,
-                        autoIgnoreKeywords = keywords
-                    )
-                )
-                statusMessage = if (enabled) "已保存 ${keywords.size} 条忽略规则" else "已关闭自动记账忽略规则"
-                showIgnoreRulesDialog = false
-            }
-        )
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun AutoIgnoreRulesDialog(
-    initialEnabled: Boolean,
-    initialKeywords: List<String>,
-    onDismiss: () -> Unit,
-    onSave: (Boolean, List<String>) -> Unit
-) {
-    var enabled by remember(initialEnabled) { mutableStateOf(initialEnabled) }
-    var keywords by remember(initialKeywords) { mutableStateOf(initialKeywords) }
-    var inputText by remember { mutableStateOf("") }
-
-    fun addFromInput() {
-        val parts = inputText
-            .split(',', '，', '、', '\n', ' ')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-        if (parts.isNotEmpty()) {
-            keywords = (keywords + parts).distinct()
-            inputText = ""
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = EmeraldTokens.DialogBg,
-        title = { Text("自动记账忽略规则", color = EmeraldTokens.TextPrimary) },
-        text = {
-            Column(
-                modifier = Modifier
-                    .imePadding()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "启用自动忽略",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = EmeraldTokens.TextPrimary
-                        )
-                        Text(
-                            text = "通知、无障碍和截图识别命中下方词条时静默跳过",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = EmeraldTokens.TextSecondary
-                        )
-                    }
-                    Switch(checked = enabled, onCheckedChange = { enabled = it })
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = inputText,
-                        onValueChange = { inputText = it },
-                        label = { Text("新增关键词（如：标普500）") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = { addFromInput() }) {
-                        Text("添加", color = EmeraldTokens.AccentBlue, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-
-                if (keywords.isEmpty()) {
-                    Text(
-                        text = "当前无忽略词条，可点下方「恢复默认」或自行添加。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = EmeraldTokens.TextMuted
-                    )
-                } else {
-                    Text(
-                        text = "已生效词条（点击可移除）：",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = EmeraldTokens.TextSecondary
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        for (kw in keywords) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(EmeraldTokens.TagBg)
-                                    .clickable { keywords = keywords - kw }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp)
-                            ) {
-                                Text(
-                                    text = "$kw ×",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = EmeraldTokens.TextPrimary
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Row {
-                TextButton(onClick = {
-                    keywords = defaultAutoIgnoreKeywords()
-                    enabled = true
-                }) {
-                    Text("恢复默认", color = EmeraldTokens.AccentBlue)
-                }
-                TextButton(onClick = {
-                    addFromInput()
-                    onSave(enabled, keywords)
-                }) {
-                    Text("保存", color = EmeraldTokens.TextPrimary, fontWeight = FontWeight.Bold)
-                }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消", color = EmeraldTokens.TextSecondary)
-            }
-        }
-    )
 }
 
 @Composable
@@ -803,33 +645,36 @@ private fun isNotificationListenerEnabled(context: Context): Boolean {
 }
 
 /**
- * On Xiaomi MIUI/HyperOS, top heads-up banners are gated by custom AppOp 10021 (OP_FLOAT_NOTIFICATION),
- * which defaults to MODE_IGNORED on fresh installs even when POST_NOTIFICATIONS is granted.
+ * Checks standard Android runtime notification permission, app-level notification toggle,
+ * and our high-importance heads-up channel status (without relying on private OEM AppOps
+ * that false-negative on HyperOS when optional badges/lock-screen flags are left off).
  */
-private fun isFloatingNotificationAllowed(context: Context): Boolean {
-    val isXiaomi = Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true) ||
-        Build.BRAND.equals("Xiaomi", ignoreCase = true) ||
-        Build.BRAND.equals("Redmi", ignoreCase = true)
-    if (!isXiaomi) return true
-    return runCatching {
-        val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return true
-        val method = AppOpsManager::class.java.getMethod(
-            "checkOpNoThrow",
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            String::class.java
-        )
-        val mode = method.invoke(appOps, 10021, Process.myUid(), context.packageName) as? Int
-        mode == AppOpsManager.MODE_ALLOWED
-    }.getOrDefault(true)
+private fun isTopBannerNotificationReady(context: Context): Boolean {
+    val runtimeGranted = Build.VERSION.SDK_INT < 33 ||
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    if (!runtimeGranted) return false
+    if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
+
+    BillNotifier.ensureChannel(context)
+    val nm = context.getSystemService(NotificationManager::class.java) ?: return true
+    val channel = nm.getNotificationChannel(BillNotifier.CHANNEL_ID) ?: return true
+    return channel.importance >= NotificationManager.IMPORTANCE_HIGH
 }
 
 private fun openAppNotificationSettings(context: Context) {
-    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+    BillNotifier.ensureChannel(context)
+    val channelIntent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        putExtra(Settings.EXTRA_CHANNEL_ID, BillNotifier.CHANNEL_ID)
+    }
+    val appIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
         putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
     }
-    runCatching { context.startActivity(intent) }
-        .onFailure { openAppDetailsSettings(context) }
+    runCatching { context.startActivity(channelIntent) }
+        .onFailure {
+            runCatching { context.startActivity(appIntent) }
+                .onFailure { openAppDetailsSettings(context) }
+        }
 }
 
 private fun requestIgnoreBatteryOptimizations(context: Context) {

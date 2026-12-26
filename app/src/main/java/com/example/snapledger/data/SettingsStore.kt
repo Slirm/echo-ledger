@@ -31,7 +31,6 @@ class SettingsStore(context: Context) {
             .putBoolean("enable_sound", cleaned.enableSound)
             .putBoolean("hide_from_recents", cleaned.hideFromRecents)
             .putLong("monthly_budget_cent", cleaned.monthlyBudgetCent)
-            .putString("savings_goals_json", serializeGoals(cleaned.goals))
             .putString("recurring_bills_json", serializeRecurringBills(cleaned.recurringBills))
             .putBoolean("enable_auto_ignore", cleaned.enableAutoIgnore)
             .putString("auto_ignore_keywords_json", serializeStringList(cleaned.autoIgnoreKeywords))
@@ -43,6 +42,22 @@ class SettingsStore(context: Context) {
 
     private fun load(): AppSettings {
         val defaults = AppSettings()
+        val legacyDefault13 = setOf(
+            "蚂蚁财富", "基金销售", "基金定投", "定投", "基金份额", "基金申购",
+            "投资理财", "余额宝转入", "零钱通转入", "理财通",
+            "信用卡还款", "花呗还款", "还花呗"
+        )
+        val rawIgnore = parseStringList(
+            prefs.getString("auto_ignore_keywords_json", null),
+            defaults.autoIgnoreKeywords
+        )
+        // Migrate untouched legacy 13-item default set cleanly to the trimmed 3-item defaults
+        val resolvedIgnore = if (rawIgnore.size == legacyDefault13.size && rawIgnore.toSet() == legacyDefault13) {
+            prefs.edit().putString("auto_ignore_keywords_json", serializeStringList(defaults.autoIgnoreKeywords)).apply()
+            defaults.autoIgnoreKeywords
+        } else {
+            rawIgnore
+        }
         return AppSettings(
             apiBaseUrl = prefs.getString("api_base_url", defaults.apiBaseUrl) ?: defaults.apiBaseUrl,
             apiKey = prefs.getString("api_key", defaults.apiKey) ?: defaults.apiKey,
@@ -52,13 +67,9 @@ class SettingsStore(context: Context) {
             enableSound = prefs.getBoolean("enable_sound", defaults.enableSound),
             hideFromRecents = prefs.getBoolean("hide_from_recents", defaults.hideFromRecents),
             monthlyBudgetCent = prefs.getLong("monthly_budget_cent", defaults.monthlyBudgetCent),
-            goals = parseGoals(prefs.getString("savings_goals_json", null)),
             recurringBills = parseRecurringBills(prefs.getString("recurring_bills_json", null)),
             enableAutoIgnore = prefs.getBoolean("enable_auto_ignore", defaults.enableAutoIgnore),
-            autoIgnoreKeywords = parseStringList(
-                prefs.getString("auto_ignore_keywords_json", null),
-                defaults.autoIgnoreKeywords
-            ),
+            autoIgnoreKeywords = resolvedIgnore,
             expenseCategories = normalizeCategoryList(
                 parseStringList(prefs.getString("expense_categories_json", null), DEFAULT_CATEGORIES),
                 DEFAULT_CATEGORIES

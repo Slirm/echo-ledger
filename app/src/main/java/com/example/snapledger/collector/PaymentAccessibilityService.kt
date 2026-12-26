@@ -15,6 +15,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.annotation.RequiresApi
 import com.example.snapledger.SnapLedgerApp
 import com.example.snapledger.domain.BillPipeline
+import com.example.snapledger.domain.LiveScreenBillParser
 import com.example.snapledger.domain.LocalOcrEngine
 import com.example.snapledger.domain.LocalRegexParser
 import com.example.snapledger.notification.BillFloatingBanner
@@ -44,7 +45,13 @@ class PaymentAccessibilityService : AccessibilityService() {
     private var lastWindowClass: String = ""
 
     @Volatile
-    private var firstPendingEventAtMs: Long = 0L
+    private var lastInspectFinishedAtMs: Long = 0L
+
+    @Volatile
+    private var rescanRequested: Boolean = false
+
+    @Volatile
+    private var pendingRescanPkg: String = ""
 
     @Volatile
     private var activeCapturedLiveSig: String? = null
@@ -115,41 +122,67 @@ class PaymentAccessibilityService : AccessibilityService() {
 
         val now = System.currentTimeMillis()
         if (isWindowSwitch) {
-            firstPendingEventAtMs = now
+            rescanRequested = false
+            pendingRescanPkg = resolvedPkg
             inspectJob?.cancel()
             inspectJob = serviceScope.launch {
-                delay(260L)
-                firstPendingEventAtMs = 0L
-                inspectActiveScreen(resolvedPkg, isWindowSwitch = true)
-                // Second settle pass for async WeChat/Alipay subview & Desc population
-                delay(620L)
-                inspectActiveScreen(resolvedPkg, isWindowSwitch = false)
+                // Fast initial scan + staggered settle passes so async Alipay/WeChat
+                // detail pages enrich within ~0.1s–0.9s without being starved by content events.
+                delay(100L)
+                runInspectPass(resolvedPkg, isWindowSwitch = true)
+                delay(280L)
+                runInspectPass(resolvedPkg, isWindowSwitch = false)
+                delay(520L)
+                runInspectPass(resolvedPkg, isWindowSwitch = false)
+                flushPendingRescanIfNeeded()
             }
             return
         }
 
-        // Anti-starvation throttle: coalesce content changes within 260ms, but force a scan
-        // at least every 850ms so continuous WeChat payment animations never starve inspection.
-        if (firstPendingEventAtMs == 0L) {
-            firstPendingEventAtMs = now
-        } else if (now - firstPendingEventAtMs >= 850L) {
-            if (inspectJob?.isActive == true) return
-            firstPendingEventAtMs = now
+        // Throttle instead of cancel-looping debounce: never cancel an active scan on content
+        // bursts; queue at most one follow-up pass so updates reflect within ~120ms–220ms.
+        pendingRescanPkg = resolvedPkg
+        if (inspectJob?.isActive == true) {
+            rescanRequested = true
+            return
         }
-        inspectJob?.cancel()
+        val waitMs = (220L - (now - lastInspectFinishedAtMs)).coerceIn(60L, 220L)
+        rescanRequested = false
         inspectJob = serviceScope.launch {
-            delay(260L)
-            firstPendingEventAtMs = 0L
-            inspectActiveScreen(resolvedPkg, isWindowSwitch = false)
+            delay(waitMs)
+            runInspectPass(resolvedPkg, isWindowSwitch = false)
+            flushPendingRescanIfNeeded()
+        }
+    }
+
+    private suspend fun runInspectPass(pkg: String, isWindowSwitch: Boolean) {
+        try {
+            inspectActiveScreen(pkg, isWindowSwitch)
+        } finally {
+            lastInspectFinishedAtMs = System.currentTimeMillis()
+        }
+    }
+
+    private suspend fun flushPendingRescanIfNeeded() {
+        var guard = 0
+        while (rescanRequested && guard < 2) {
+            rescanRequested = false
+            val targetPkg = pendingRescanPkg
+            if (!isMonitoredPackage(targetPkg)) break
+            delay(200L)
+            runInspectPass(targetPkg, isWindowSwitch = false)
+            guard++
         }
     }
 
     private suspend fun inspectActiveScreen(pkg: String, isWindowSwitch: Boolean) {
+        val startNs = System.nanoTime()
         val now = System.currentTimeMillis()
         val (nodeText, nodeCount) = extractActiveScreenText(pkg)
+        val extractMs = (System.nanoTime() - startNs) / 1_000_000L
         val winCls = lastWindowClass.substringAfterLast('.')
 
-        if (LocalRegexParser.hasCashierTriggerHint(nodeText, lastWindowClass)) {
+        if (LiveScreenBillParser.hasCashierTriggerHint(nodeText, lastWindowClass)) {
             paymentArmedUntilMs = now + 45_000L
             activeCapturedLiveSig = null
             if (isWindowSwitch) {
@@ -158,8 +191,8 @@ class PaymentAccessibilityService : AccessibilityService() {
         }
 
         val isPaymentContext = now <= paymentArmedUntilMs ||
-            LocalRegexParser.isDedicatedPaymentResultWindow(lastWindowClass)
-        val isLiveResult = nodeText.isNotBlank() && LocalRegexParser.isLivePaymentResultScreen(nodeText)
+            LiveScreenBillParser.isDedicatedPaymentResultWindow(lastWindowClass)
+        val isLiveResult = nodeText.isNotBlank() && LiveScreenBillParser.isLivePaymentResultScreen(nodeText)
 
         if (isLiveResult && isPaymentContext) {
             val sig = buildSignature(pkg, nodeText)
@@ -201,16 +234,44 @@ class PaymentAccessibilityService : AccessibilityService() {
             if (!isLiveResult && nodeCount > 0) {
                 activeCapturedLiveSig = null
             }
-            if (isWindowSwitch && nodeCount > 0) {
-                val preview = nodeText.lineSequence().take(3).joinToString(" / ").take(48)
-                appendDiagLog("忽略非付款态: $pkg ($winCls) 节点=$nodeCount [$preview]")
+            if (!isLiveResult && nodeText.isNotBlank() && LiveScreenBillParser.isSingleBillDetailScreen(nodeText)) {
+                val txId = LocalRegexParser.extractTransactionId(nodeText).orEmpty()
+                val amt = LocalRegexParser.extractAmountCent(nodeText) ?: 0L
+                val prodHint = LocalRegexParser.extractProductSummary(nodeText).orEmpty().take(24)
+                val detailSig = "detail|$pkg|$amt|$txId|$prodHint"
+                if (!isRecentlyHandled(detailSig, now, 60_000L)) {
+                    val enriched = BillPipeline.tryEnrichExistingFromDetailScreen(
+                        rawText = nodeText,
+                        sourceApp = pkg,
+                        occurredAt = now
+                    )
+                    if (enriched != null) {
+                        markHandled(detailSig, now, updateActiveLive = false)
+                        appendDiagLog("详情静默补全(${extractMs}ms/节点=$nodeCount): -> ${enriched.merchant} (${enriched.amountCent}分)")
+                    } else if (txId.isNotEmpty() && prodHint.isNotEmpty()) {
+                        markHandled(detailSig, now, updateActiveLive = false)
+                        appendDiagLog("详情无需补全(${extractMs}ms/节点=$nodeCount): amt=${amt}分 prod=$prodHint")
+                    } else {
+                        val allLines = nodeText.lines()
+                        val idx = allLines.indexOfFirst { it.contains("商品说明") || it.contains("商品名称") }
+                        val ctx = if (idx >= 0) {
+                            allLines.subList((idx - 1).coerceAtLeast(0), (idx + 3).coerceAtMost(allLines.size)).joinToString(" | ").take(120)
+                        } else ""
+                        appendDiagLog("详情未命中补全(${extractMs}ms/节点=$nodeCount): amt=${amt}分 tx=${if (txId.isEmpty()) "无" else "有"} prod=${if (prodHint.isEmpty()) "无" else prodHint} ctx=[$ctx]")
+                    }
+                }
+                return
+            }
+            if ((isWindowSwitch || nodeText.contains("账单详情")) && nodeCount > 0) {
+                val preview = nodeText.lineSequence().take(4).joinToString(" / ").take(64)
+                appendDiagLog("忽略非付款态(${extractMs}ms/switch=$isWindowSwitch): $pkg ($winCls) 节点=$nodeCount [$preview]")
             }
         }
 
         if (isPaymentContext && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val hasCompletionCue = LocalRegexParser.hasPaymentCompletionHint(nodeText, lastWindowClass)
+            val hasCompletionCue = LiveScreenBillParser.hasPaymentCompletionHint(nodeText, lastWindowClass)
             val cashierJustTransitioned = isWindowSwitch && now <= paymentArmedUntilMs &&
-                !LocalRegexParser.hasCashierTriggerHint(nodeText, "")
+                !LiveScreenBillParser.hasCashierTriggerHint(nodeText, "")
             if (hasCompletionCue || cashierJustTransitioned) {
                 delay(300L)
                 captureOcrAndProcess(pkg, fallbackNodeText = nodeText.takeIf { it.isNotBlank() }, allowRetry = true)
@@ -254,7 +315,7 @@ class PaymentAccessibilityService : AccessibilityService() {
                                 .getOrDefault("")
                             val ts = System.currentTimeMillis()
                             val validOcrBill = ocrText.isNotBlank() &&
-                                LocalRegexParser.isLivePaymentResultScreen(ocrText)
+                                LiveScreenBillParser.isLivePaymentResultScreen(ocrText)
                             if (validOcrBill) {
                                 val ocrSig = buildSignature(pkg, ocrText)
                                 val cd = effectiveCooldownMs(ts)
@@ -315,7 +376,7 @@ class PaymentAccessibilityService : AccessibilityService() {
 
     private fun handleFallbackIfNeeded(pkg: String, fallbackNodeText: String?) {
         if (fallbackNodeText.isNullOrBlank()) return
-        if (!LocalRegexParser.isLivePaymentResultScreen(fallbackNodeText)) return
+        if (!LiveScreenBillParser.isLivePaymentResultScreen(fallbackNodeText)) return
         val ts = System.currentTimeMillis()
         val sig = buildSignature(pkg, fallbackNodeText)
         if (sig == activeCapturedLiveSig || isRecentlyHandled(sig, ts, effectiveCooldownMs(ts))) return
@@ -341,15 +402,17 @@ class PaymentAccessibilityService : AccessibilityService() {
         return prev != null && nowMs - prev < cooldownMs
     }
 
-    private fun markHandled(sig: String, nowMs: Long) {
-        activeCapturedLiveSig = sig
+    private fun markHandled(sig: String, nowMs: Long, updateActiveLive: Boolean = true) {
+        if (updateActiveLive) {
+            activeCapturedLiveSig = sig
+        }
         synchronized(recentCapturedSignatures) {
             recentCapturedSignatures.put(sig, nowMs)
         }
     }
 
     private fun buildSignature(pkg: String, text: String): String =
-        LocalRegexParser.extractLiveSignatureKey(text, pkg)
+        LiveScreenBillParser.extractLiveSignatureKey(text, pkg)
 
     private data class PositionedText(
         val text: String,
@@ -452,7 +515,10 @@ class PaymentAccessibilityService : AccessibilityService() {
                 .thenBy { it.seq }
         )
 
-        // Group horizontally aligned sibling nodes (e.g. "支付时间  2026...", "¥  0.01") onto the same visual line
+        // Group horizontally aligned sibling nodes onto the same visual line.
+        // In addition to centerY (single-line labels like "支付时间  2026..."), match top edges
+        // so single-line row labels ("商品说明") stay paired with wrapped multi-line values
+        // ("爷爷不泡茶...\nApp-...\n07") whose centerY sits much lower.
         val lines = ArrayList<MutableList<PositionedText>>()
         for (item in items) {
             val lastLine = lines.lastOrNull()
@@ -460,8 +526,12 @@ class PaymentAccessibilityService : AccessibilityService() {
                 lines.add(mutableListOf(item))
             } else {
                 val anchor = lastLine.first()
-                val tolerance = (min(anchor.height, item.height) * 0.55f).toInt().coerceAtLeast(18)
-                if (abs(item.centerY - anchor.centerY) <= tolerance) {
+                val minH = min(anchor.height, item.height)
+                val centerTol = (minH * 0.55f).toInt().coerceAtLeast(18)
+                val topTol = (minH * 0.45f).toInt().coerceAtLeast(18)
+                val sameRowByCenter = abs(item.centerY - anchor.centerY) <= centerTol
+                val sameRowByTop = abs(item.top - anchor.top) <= topTol
+                if (sameRowByCenter || sameRowByTop) {
                     lastLine.add(item)
                 } else {
                     lines.add(mutableListOf(item))
@@ -494,6 +564,7 @@ class PaymentAccessibilityService : AccessibilityService() {
         private val diagLogs = ArrayDeque<String>(16)
 
         private fun appendDiagLog(msg: String) {
+            Log.d("SnapLedgerA11y", msg)
             val time = java.time.LocalTime.now().withNano(0).toString()
             synchronized(diagLogs) {
                 if (diagLogs.size >= 14) diagLogs.removeFirst()

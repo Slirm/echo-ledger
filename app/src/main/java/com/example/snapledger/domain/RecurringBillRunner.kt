@@ -92,7 +92,8 @@ object RecurringBillRunner {
 
         val zone = ZoneId.systemDefault()
         val nowMillis = System.currentTimeMillis()
-        val existingByRuleTag: Map<String, Set<LocalDate>> = SnapLedgerApp.db.billsFlow.value
+        // Query SQLite directly so background WorkManager runs stay accurate even before UI flows warm up
+        val existingByRuleTag: Map<String, Set<LocalDate>> = SnapLedgerApp.db.getAllBills()
             .asSequence()
             .filter { it.sourceApp.startsWith("recurring_") }
             .groupBy(

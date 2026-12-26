@@ -21,6 +21,7 @@ android {
 
     buildTypes {
         release {
+            // shortcut: keeps debug keystore so `adb install -r` upgrades seamlessly without wiping existing bills on the current phone; switch to a dedicated release keystore after exporting JSON backup
             signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
@@ -43,7 +44,6 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)
-    implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.mlkit.text.recognition.chinese)
     implementation(libs.androidx.compose.ui)

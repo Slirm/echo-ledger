@@ -26,11 +26,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.PersonOutline
-import androidx.compose.material.icons.rounded.PieChart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -74,6 +69,8 @@ import com.example.snapledger.collector.PaymentAccessibilityService
 import com.example.snapledger.data.Bill
 import com.example.snapledger.data.formatCentPlain
 import com.example.snapledger.domain.LocalRegexParser
+import com.example.snapledger.ui.AppIcons
+import com.example.snapledger.ui.AutoIgnoreRulesScreen
 import com.example.snapledger.ui.BillSearchScreen
 import com.example.snapledger.ui.BillsScreen
 import com.example.snapledger.ui.CategoriesManageScreen
@@ -118,13 +115,16 @@ class MainActivity : ComponentActivity() {
                 var showSearchScreen by remember { mutableStateOf(false) }
                 var showCategoriesScreen by remember { mutableStateOf(false) }
                 var showMerchantRulesScreen by remember { mutableStateOf(false) }
+                var showAutoIgnoreScreen by remember { mutableStateOf(false) }
 
                 // Swipe-back on secondary tabs returns to Home tab; on Home tab moves task to background without killing process
-                BackHandler(enabled = tab != 0 && !showRecurringScreen && !showSearchScreen && !showCategoriesScreen && !showMerchantRulesScreen) {
+                BackHandler(
+                    enabled = tab != 0 && !showRecurringScreen && !showSearchScreen && !showCategoriesScreen && !showMerchantRulesScreen && !showAutoIgnoreScreen
+                ) {
                     tab = 0
                 }
                 BackHandler(
-                    enabled = tab == 0 && editingBill == null && !showAddDialog && !showBudgetDialog && !showRecurringScreen && !showSearchScreen && !showCategoriesScreen && !showMerchantRulesScreen
+                    enabled = tab == 0 && editingBill == null && !showAddDialog && !showBudgetDialog && !showRecurringScreen && !showSearchScreen && !showCategoriesScreen && !showMerchantRulesScreen && !showAutoIgnoreScreen
                 ) {
                     moveTaskToBack(true)
                 }
@@ -171,12 +171,14 @@ class MainActivity : ComponentActivity() {
                                         onClickBudget = { showBudgetDialog = true },
                                         onOpenSearch = { showSearchScreen = true },
                                         onEditBill = { editingBill = it },
+                                        onDeleteBill = { SnapLedgerApp.db.deleteBill(it) },
                                         contentPadding = innerPadding
                                     )
                                     1 -> StatsScreen(
                                         bills = bills,
                                         selectedMonth = selectedMonth,
                                         onChangeMonth = { selectedMonth = it },
+                                        onEditBill = { editingBill = it },
                                         contentPadding = innerPadding
                                     )
                                     else -> SettingsScreen(
@@ -187,6 +189,7 @@ class MainActivity : ComponentActivity() {
                                         onOpenCategoriesScreen = { showCategoriesScreen = true },
                                         onOpenRecurringScreen = { showRecurringScreen = true },
                                         onOpenMerchantRulesScreen = { showMerchantRulesScreen = true },
+                                        onOpenAutoIgnoreScreen = { showAutoIgnoreScreen = true },
                                         contentPadding = innerPadding
                                     )
                                 }
@@ -237,6 +240,14 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                if (showAutoIgnoreScreen) {
+                    AutoIgnoreRulesScreen(
+                        settings = settings,
+                        onSaveSettings = SnapLedgerApp.settings::save,
+                        onClose = { showAutoIgnoreScreen = false }
+                    )
+                }
+
                 if (showRecurringScreen) {
                     RecurringBillsScreen(
                         settings = settings,
@@ -261,7 +272,6 @@ class MainActivity : ComponentActivity() {
                             } else {
                                 SnapLedgerApp.db.updateBill(bill)
                             }
-                            SnapLedgerApp.db.saveMerchantRule(bill.merchant, bill.category)
                             if (!keepOpen) {
                                 showAddDialog = false
                                 editingBill = null
@@ -313,6 +323,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         syncKeepAliveAndRecents()
+        SnapLedgerApp.runDueRecurringAsync(applicationContext)
     }
 
     override fun onStop() {
@@ -420,9 +431,9 @@ private fun DualPillBottomBar(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                NavPillItem("账单", Icons.AutoMirrored.Rounded.ReceiptLong, currentTab == 0, { onSelectTab(0) }, Modifier.weight(1f))
-                NavPillItem("统计", Icons.Rounded.PieChart, currentTab == 1, { onSelectTab(1) }, Modifier.weight(1f))
-                NavPillItem("我的", Icons.Rounded.PersonOutline, currentTab == 2, { onSelectTab(2) }, Modifier.weight(1f))
+                NavPillItem("账单", AppIcons.ReceiptLong, currentTab == 0, { onSelectTab(0) }, Modifier.weight(1f))
+                NavPillItem("统计", AppIcons.PieChart, currentTab == 1, { onSelectTab(1) }, Modifier.weight(1f))
+                NavPillItem("我的", AppIcons.PersonOutline, currentTab == 2, { onSelectTab(2) }, Modifier.weight(1f))
             }
         }
 
@@ -447,7 +458,7 @@ private fun DualPillBottomBar(
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = Icons.Rounded.Add,
+                imageVector = AppIcons.Add,
                 contentDescription = "手动记账",
                 tint = Color.White,
                 modifier = Modifier.size(26.dp)

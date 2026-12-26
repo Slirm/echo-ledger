@@ -7,11 +7,12 @@ import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.core.content.IntentCompat
+import com.example.snapledger.SnapLedgerApp
 import com.example.snapledger.data.BillSource
 import com.example.snapledger.domain.BillPipeline
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class ShareReceiveActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -30,8 +31,14 @@ class ShareReceiveActivity : Activity() {
 
         val appContext = applicationContext
         Toast.makeText(appContext, "正在识别账单截图…", Toast.LENGTH_SHORT).show()
-        CoroutineScope(Dispatchers.IO).launch {
-            BillPipeline.processImageUri(appContext, imageUri, BillSource.SHARE)
+        SnapLedgerApp.appScope.launch {
+            val resultMsg = BillPipeline.processImageUri(appContext, imageUri, BillSource.SHARE)
+            // BillNotifier pops a banner when saved; show a brief Toast when skipped, duplicated, or failed
+            if (!resultMsg.contains("已通过本地 OCR 记账")) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(appContext, resultMsg, Toast.LENGTH_SHORT).show()
+                }
+            }
         }
         finish()
     }

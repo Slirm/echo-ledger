@@ -6,6 +6,12 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+data class BackupPayload(
+    val bills: List<Bill>,
+    val merchantRules: Map<String, String>,
+    val settings: AppSettings? = null
+)
+
 object BackupCodec {
     private val timeFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
 
@@ -31,9 +37,13 @@ object BackupCodec {
         }
     }
 
-    fun exportJson(bills: List<Bill>, rules: Map<String, String>): String {
+    fun exportJson(
+        bills: List<Bill>,
+        rules: Map<String, String>,
+        settings: AppSettings? = null
+    ): String {
         val root = JSONObject()
-        root.put("version", 1)
+        root.put("version", if (settings != null) 2 else 1)
         root.put("exportedAt", System.currentTimeMillis())
 
         val billArr = JSONArray()
@@ -61,10 +71,28 @@ object BackupCodec {
         for ((k, v) in rules) rulesObj.put(k, v)
         root.put("merchantRules", rulesObj)
 
+        if (settings != null) {
+            // Intentionally excludes apiKey so backups never leak credentials
+            val settingsObj = JSONObject().apply {
+                put("monthlyBudgetCent", settings.monthlyBudgetCent)
+                put("expenseCategories", JSONArray(serializeStringList(settings.expenseCategories)))
+                put("incomeCategories", JSONArray(serializeStringList(settings.incomeCategories)))
+                put("recurringBills", JSONArray(serializeRecurringBills(settings.recurringBills)))
+                put("enableAutoIgnore", settings.enableAutoIgnore)
+                put("autoIgnoreKeywords", JSONArray(serializeStringList(settings.autoIgnoreKeywords)))
+            }
+            root.put("settings", settingsObj)
+        }
+
         return root.toString(2)
     }
 
     fun parseJson(raw: String): Pair<List<Bill>, Map<String, String>> {
+        val payload = parseFullBackup(raw, baseSettings = null)
+        return payload.bills to payload.merchantRules
+    }
+
+    fun parseFullBackup(raw: String, baseSettings: AppSettings?): BackupPayload {
         val root = JSONObject(raw)
         val bills = mutableListOf<Bill>()
         val billArr = root.optJSONArray("bills") ?: JSONArray()
@@ -96,7 +124,34 @@ object BackupCodec {
                 rules[k] = rulesObj.optString(k, "")
             }
         }
-        return bills to rules
+
+        val settingsObj = root.optJSONObject("settings")
+        val restoredSettings = if (settingsObj != null && baseSettings != null) {
+            val expCats = settingsObj.optJSONArray("expenseCategories")?.let {
+                normalizeCategoryList(parseStringList(it.toString(), baseSettings.expenseCategories), DEFAULT_CATEGORIES)
+            } ?: baseSettings.expenseCategories
+            val incCats = settingsObj.optJSONArray("incomeCategories")?.let {
+                normalizeCategoryList(parseStringList(it.toString(), baseSettings.incomeCategories), INCOME_CATEGORIES)
+            } ?: baseSettings.incomeCategories
+            val recurring = settingsObj.optJSONArray("recurringBills")?.let {
+                parseRecurringBills(it.toString())
+            } ?: baseSettings.recurringBills
+            val ignoreKws = settingsObj.optJSONArray("autoIgnoreKeywords")?.let {
+                parseStringList(it.toString(), baseSettings.autoIgnoreKeywords)
+            } ?: baseSettings.autoIgnoreKeywords
+            baseSettings.copy(
+                monthlyBudgetCent = settingsObj.optLong("monthlyBudgetCent", baseSettings.monthlyBudgetCent).coerceAtLeast(0L),
+                expenseCategories = expCats,
+                incomeCategories = incCats,
+                recurringBills = recurring,
+                enableAutoIgnore = settingsObj.optBoolean("enableAutoIgnore", baseSettings.enableAutoIgnore),
+                autoIgnoreKeywords = ignoreKws
+            )
+        } else {
+            null
+        }
+
+        return BackupPayload(bills = bills, merchantRules = rules, settings = restoredSettings)
     }
 
     private fun csvEscape(value: String): String {

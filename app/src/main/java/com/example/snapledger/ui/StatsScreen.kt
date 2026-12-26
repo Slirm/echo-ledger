@@ -1,5 +1,10 @@
 package com.example.snapledger.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -44,6 +49,7 @@ import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.PI
@@ -56,31 +62,117 @@ import com.example.snapledger.data.formatCent
 import java.time.Instant
 import java.time.YearMonth
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-private data class CategoryStat(
+private val STATS_BILL_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
+
+internal data class CategoryStat(
     val category: String,
     val totalCent: Long,
     val count: Int,
     val ratio: Float
 )
 
-private data class BarBucket(
+internal data class BarBucket(
     val label: String,
     val amountCent: Long
 )
+
+internal data class PeriodExpenseSummary(
+    val totalExpenseCent: Long,
+    val totalIncomeCent: Long,
+    val expenseCount: Int,
+    val largestCent: Long,
+    val avgPerActiveDayCent: Long,
+    val stats: List<CategoryStat>,
+    val trendBuckets: List<BarBucket>
+)
+
+internal fun computePeriodExpenseSummary(
+    periodBills: List<Bill>,
+    periodMode: Int,
+    zone: ZoneId
+): PeriodExpenseSummary {
+    val expenses = periodBills.filter { it.type == BillType.EXPENSE }
+    val refunds = periodBills.filter { it.type == BillType.REFUND }
+    val expAndRef = periodBills.filter { it.type == BillType.EXPENSE || it.type == BillType.REFUND }
+
+    val totalExpenseCent = (expenses.sumOf { it.amountCent } - refunds.sumOf { it.amountCent }).coerceAtLeast(0L)
+    val totalIncomeCent = periodBills.filter { it.type == BillType.INCOME }.sumOf { it.amountCent }
+    val largestCent = if (totalExpenseCent == 0L) 0L else expenses.maxOfOrNull { it.amountCent } ?: 0L
+    val activeDays = expenses
+        .map { Instant.ofEpochMilli(it.occurredAt).atZone(zone).toLocalDate() }
+        .distinct()
+        .size
+        .coerceAtLeast(1)
+    val avgPerActiveDayCent = if (totalExpenseCent == 0L) 0L else totalExpenseCent / activeDays
+
+    val rawStats = expAndRef.groupBy { it.category }
+        .mapNotNull { (cat, list) ->
+            val catExp = list.filter { it.type == BillType.EXPENSE }.sumOf { it.amountCent }
+            val catRef = list.filter { it.type == BillType.REFUND }.sumOf { it.amountCent }
+            val net = (catExp - catRef).coerceAtLeast(0L)
+            if (net <= 0L) null else Triple(cat, net, list.count { it.type == BillType.EXPENSE })
+        }
+        .sortedByDescending { it.second }
+    val sliceDenominator = rawStats.sumOf { it.second }
+    val stats = rawStats.map { (cat, net, count) ->
+        CategoryStat(
+            category = cat,
+            totalCent = net,
+            count = count,
+            ratio = if (sliceDenominator > 0L) net.toFloat() / sliceDenominator.toFloat() else 0f
+        )
+    }
+
+    val trendBuckets = if (periodMode == 1) {
+        val byMonth = expAndRef.groupBy { Instant.ofEpochMilli(it.occurredAt).atZone(zone).monthValue }
+        (1..12).map { m ->
+            val bucketBills = byMonth[m].orEmpty()
+            val net = (bucketBills.filter { it.type == BillType.EXPENSE }.sumOf { it.amountCent } -
+                bucketBills.filter { it.type == BillType.REFUND }.sumOf { it.amountCent }).coerceAtLeast(0L)
+            BarBucket("${m}月", net)
+        }
+    } else {
+        val byDay = expAndRef.groupBy { Instant.ofEpochMilli(it.occurredAt).atZone(zone).dayOfMonth }
+        val days = byDay.keys.sorted()
+        val window = if (days.isEmpty()) (1..7).toList() else {
+            val maxDay = days.last().coerceAtLeast(7)
+            ((maxDay - 6).coerceAtLeast(1)..maxDay).toList()
+        }
+        window.map { d ->
+            val bucketBills = byDay[d].orEmpty()
+            val net = (bucketBills.filter { it.type == BillType.EXPENSE }.sumOf { it.amountCent } -
+                bucketBills.filter { it.type == BillType.REFUND }.sumOf { it.amountCent }).coerceAtLeast(0L)
+            BarBucket("${d}日", net)
+        }
+    }
+
+    return PeriodExpenseSummary(
+        totalExpenseCent = totalExpenseCent,
+        totalIncomeCent = totalIncomeCent,
+        expenseCount = expenses.size,
+        largestCent = largestCent,
+        avgPerActiveDayCent = avgPerActiveDayCent,
+        stats = stats,
+        trendBuckets = trendBuckets
+    )
+}
 
 @Composable
 fun StatsScreen(
     bills: List<Bill>,
     selectedMonth: YearMonth,
     onChangeMonth: (YearMonth) -> Unit,
+    onEditBill: (Bill) -> Unit,
     contentPadding: PaddingValues
 ) {
     val zone = remember { ZoneId.systemDefault() }
     // 0 = 按月, 1 = 按年
     var periodMode by rememberSaveable { mutableIntStateOf(0) }
     var selectedCategory by remember { mutableStateOf<String?>(null) }
+    var expandedCategory by remember { mutableStateOf<String?>(null) }
 
     val periodBills = remember(bills, selectedMonth, periodMode) {
         bills.filter {
@@ -89,48 +181,24 @@ fun StatsScreen(
             else zdt.year == selectedMonth.year
         }
     }
-    val expenses = remember(periodBills) { periodBills.filter { it.type == BillType.EXPENSE } }
-    val totalExpenseCent = remember(expenses) { expenses.sumOf { it.amountCent } }
-    val totalIncomeCent = remember(periodBills) {
-        periodBills.filter { it.type == BillType.INCOME }.sumOf { it.amountCent }
+    val billsByCategory = remember(periodBills) {
+        periodBills
+            .filter { it.type == BillType.EXPENSE || it.type == BillType.REFUND }
+            .sortedByDescending { it.occurredAt }
+            .groupBy { it.category }
     }
-    val largestCent = remember(expenses) { expenses.maxOfOrNull { it.amountCent } ?: 0L }
-    val activeDays = remember(expenses) {
-        expenses.map { Instant.ofEpochMilli(it.occurredAt).atZone(zone).toLocalDate() }.distinct().size.coerceAtLeast(1)
+    val summary = remember(periodBills, periodMode, zone) {
+        computePeriodExpenseSummary(periodBills, periodMode, zone)
     }
-    val avgPerActiveDayCent = if (expenses.isEmpty()) 0L else totalExpenseCent / activeDays
-
-    val stats = remember(expenses, totalExpenseCent) {
-        expenses.groupBy { it.category }
-            .map { (cat, list) ->
-                val sum = list.sumOf { it.amountCent }
-                CategoryStat(
-                    category = cat,
-                    totalCent = sum,
-                    count = list.size,
-                    ratio = if (totalExpenseCent > 0L) sum.toFloat() / totalExpenseCent.toFloat() else 0f
-                )
-            }
-            .sortedByDescending { it.totalCent }
-    }
+    val totalExpenseCent = summary.totalExpenseCent
+    val totalIncomeCent = summary.totalIncomeCent
+    val largestCent = summary.largestCent
+    val avgPerActiveDayCent = summary.avgPerActiveDayCent
+    val stats = summary.stats
+    val trendBuckets = summary.trendBuckets
 
     val activeStat = remember(stats, selectedCategory) {
         stats.firstOrNull { it.category == selectedCategory }
-    }
-
-    val trendBuckets = remember(expenses, selectedMonth, periodMode) {
-        if (periodMode == 1) {
-            val byMonth = expenses.groupBy { Instant.ofEpochMilli(it.occurredAt).atZone(zone).monthValue }
-            (1..12).map { m -> BarBucket("${m}月", byMonth[m]?.sumOf { it.amountCent } ?: 0L) }
-        } else {
-            val byDay = expenses.groupBy { Instant.ofEpochMilli(it.occurredAt).atZone(zone).dayOfMonth }
-            val days = byDay.keys.sorted()
-            val window = if (days.isEmpty()) (1..7).toList() else {
-                val maxDay = days.last().coerceAtLeast(7)
-                ((maxDay - 6).coerceAtLeast(1)..maxDay).toList()
-            }
-            window.map { d -> BarBucket("${d}日", byDay[d]?.sumOf { it.amountCent } ?: 0L) }
-        }
     }
 
     LazyColumn(
@@ -159,8 +227,8 @@ fun StatsScreen(
                         .padding(3.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    PeriodToggleChip("按月", periodMode == 0) { periodMode = 0; selectedCategory = null }
-                    PeriodToggleChip("按年", periodMode == 1) { periodMode = 1; selectedCategory = null }
+                    PeriodToggleChip("按月", periodMode == 0) { periodMode = 0; selectedCategory = null; expandedCategory = null }
+                    PeriodToggleChip("按年", periodMode == 1) { periodMode = 1; selectedCategory = null; expandedCategory = null }
                 }
 
                 Row(
@@ -237,7 +305,7 @@ fun StatsScreen(
                         Column(horizontalAlignment = Alignment.End) {
                             Text("收入 ¥${formatCent(totalIncomeCent)}", style = MaterialTheme.typography.labelSmall, color = EmeraldTokens.Emerald)
                             Spacer(Modifier.height(2.dp))
-                            Text("共 ${expenses.size} 笔", style = MaterialTheme.typography.labelSmall, color = EmeraldTokens.TextSecondary)
+                            Text("共 ${summary.expenseCount} 笔", style = MaterialTheme.typography.labelSmall, color = EmeraldTokens.TextSecondary)
                         }
                     }
 
@@ -302,7 +370,7 @@ fun StatsScreen(
         if (stats.isNotEmpty()) {
             item(key = "stats_list_title", contentType = "section_title") {
                 Text(
-                    text = "分类明细（点击联动环形图）",
+                    text = "分类明细",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = EmeraldTokens.TextSecondary,
@@ -315,45 +383,122 @@ fun StatsScreen(
                 key = { _, item -> item.category },
                 contentType = { _, _ -> "stat_row" }
             ) { index, item ->
-                val isSelected = activeStat?.category == item.category
+                val isExpanded = expandedCategory == item.category
+                val isSelected = activeStat?.category == item.category || isExpanded
                 val barColor = if (index == 0) EmeraldTokens.CharcoalTop else categoryAccentColor(item.category)
+                val categoryBills = billsByCategory[item.category].orEmpty()
+
                 GlassCard(
                     modifier = Modifier.fillMaxWidth(),
-                    cornerRadius = 16.dp,
-                    onClick = {
-                        selectedCategory = if (selectedCategory == item.category) null else item.category
-                    }
+                    cornerRadius = 16.dp
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(if (isSelected) Color(0x0A282C36) else Color.Transparent)
-                            .padding(horizontal = 14.dp, vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CategoryIconBadge(category = item.category, size = 34.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    "${item.category} · ${item.count} 笔",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = EmeraldTokens.TextPrimary,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                TabularAmountText(
-                                    text = "¥${formatCent(item.totalCent)}  ${String.format(Locale.US, "%.1f%%", item.ratio * 100f)}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = EmeraldTokens.TextPrimary,
-                                    fontWeight = FontWeight.Bold
-                                )
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(if (isSelected) Color(0x0A282C36) else Color.Transparent)
+                                .clickable {
+                                    val next = if (isExpanded) null else item.category
+                                    expandedCategory = next
+                                    selectedCategory = next
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CategoryIconBadge(category = item.category, size = 34.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "${item.category} · ${item.count} 笔",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = EmeraldTokens.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    TabularAmountText(
+                                        text = "¥${formatCent(item.totalCent)}  ${String.format(Locale.US, "%.1f%%", item.ratio * 100f)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = EmeraldTokens.TextPrimary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                GlassProgressBar(progress = item.ratio, color = barColor, height = 4.dp)
                             }
-                            Spacer(Modifier.height(6.dp))
-                            GlassProgressBar(progress = item.ratio, color = barColor, height = 4.dp)
+                        }
+
+                        AnimatedVisibility(
+                            visible = isExpanded && categoryBills.isNotEmpty(),
+                            enter = expandVertically() + fadeIn(),
+                            exit = shrinkVertically() + fadeOut()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFFF8F9FB))
+                            ) {
+                                HorizontalDivider(color = EmeraldTokens.Divider)
+                                categoryBills.forEachIndexed { billIdx, bill ->
+                                    if (billIdx > 0) {
+                                        HorizontalDivider(
+                                            color = EmeraldTokens.Divider,
+                                            modifier = Modifier.padding(horizontal = 14.dp)
+                                        )
+                                    }
+                                    val timeStr = remember(bill.occurredAt, zone) {
+                                        Instant.ofEpochMilli(bill.occurredAt).atZone(zone).format(STATS_BILL_TIME_FMT)
+                                    }
+                                    val isRefund = bill.type == BillType.REFUND
+                                    val sign = if (isRefund) "+" else "-"
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onEditBill(bill) }
+                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .padding(end = 12.dp)
+                                        ) {
+                                            Text(
+                                                text = bill.merchant.ifBlank { bill.category },
+                                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.5.sp),
+                                                fontWeight = FontWeight.Medium,
+                                                color = EmeraldTokens.TextPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                text = buildString {
+                                                    append(timeStr)
+                                                    if (bill.summary.isNotBlank() && bill.summary != bill.merchant) {
+                                                        append(" · ")
+                                                        append(bill.summary)
+                                                    }
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = EmeraldTokens.TextSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        TabularAmountText(
+                                            text = "${sign}¥${formatCent(bill.amountCent)}",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.5.sp),
+                                            color = if (isRefund) EmeraldTokens.AccentBlue else EmeraldTokens.TextPrimary,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

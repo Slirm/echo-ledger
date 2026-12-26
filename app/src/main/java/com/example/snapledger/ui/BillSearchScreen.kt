@@ -25,10 +25,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -157,7 +153,7 @@ fun BillSearchScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        imageVector = AppIcons.ArrowBack,
                         contentDescription = "返回",
                         tint = EmeraldTokens.TextPrimary,
                         modifier = Modifier.size(20.dp)
@@ -178,7 +174,7 @@ fun BillSearchScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Search,
+                            imageVector = AppIcons.Search,
                             contentDescription = null,
                             tint = EmeraldTokens.TextSecondary,
                             modifier = Modifier.size(18.dp)
@@ -225,7 +221,7 @@ fun BillSearchScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Close,
+                                    imageVector = AppIcons.Close,
                                     contentDescription = "清空",
                                     tint = EmeraldTokens.TextSecondary,
                                     modifier = Modifier.size(14.dp)
@@ -295,10 +291,14 @@ fun BillSearchScreen(
                     ) { row ->
                         when (row) {
                             is BillListRow.DayHeader -> TimelineDayHeader(row)
-                            is BillListRow.BillItem -> TimelineBillRow(row, zone) {
-                                keyboardController?.hide()
-                                onEditBill(it)
-                            }
+                            is BillListRow.BillItem -> TimelineBillRow(
+                                item = row,
+                                zone = zone,
+                                onClick = {
+                                    keyboardController?.hide()
+                                    onEditBill(it)
+                                }
+                            )
                         }
                     }
                 }

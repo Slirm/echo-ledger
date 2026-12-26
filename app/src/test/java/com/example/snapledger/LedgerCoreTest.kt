@@ -1,5 +1,6 @@
 package com.example.snapledger
 
+import com.example.snapledger.data.AppSettings
 import com.example.snapledger.data.BackupCodec
 import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillSource
@@ -20,11 +21,17 @@ import com.example.snapledger.data.parseStringList
 import com.example.snapledger.data.serializeRecurringBills
 import com.example.snapledger.data.serializeStringList
 import com.example.snapledger.domain.BillDeduplicator
+import com.example.snapledger.domain.LiveScreenBillParser
 import com.example.snapledger.domain.LocalRegexParser
 import com.example.snapledger.domain.RecurringBillRunner
+import com.example.snapledger.ui.BillListRow
+import com.example.snapledger.ui.buildBillTimelineRows
 import com.example.snapledger.ui.computeDonutVisualSweeps
+import com.example.snapledger.ui.computeHomeMonthRange
+import com.example.snapledger.ui.computePeriodExpenseSummary
 import com.example.snapledger.ui.computeSafeSliceGeometry
 import com.example.snapledger.ui.filterBillsForSearch
+import com.example.snapledger.ui.shouldAppendSummaryToNote
 import kotlin.math.PI
 import kotlin.math.asin
 import org.junit.Assert.assertEquals
@@ -811,8 +818,8 @@ class LedgerCoreTest {
             0.01
             完成
         """.trimIndent()
-        assertTrue(LocalRegexParser.isLivePaymentResultScreen(wechatTransferScreen))
-        val transferBill = LocalRegexParser.parseLiveScreenBill(
+        assertTrue(LiveScreenBillParser.isLivePaymentResultScreen(wechatTransferScreen))
+        val transferBill = LiveScreenBillParser.parseLiveScreenBill(
             text = wechatTransferScreen,
             sourceApp = "com.tencent.mm",
             occurredAt = 1_797_706_020_000L,
@@ -834,8 +841,8 @@ class LedgerCoreTest {
             付款方式  花呗
             完成
         """.trimIndent()
-        assertTrue(LocalRegexParser.isLivePaymentResultScreen(alipayResultScreen))
-        val alipayBill = LocalRegexParser.parseLiveScreenBill(
+        assertTrue(LiveScreenBillParser.isLivePaymentResultScreen(alipayResultScreen))
+        val alipayBill = LiveScreenBillParser.parseLiveScreenBill(
             text = alipayResultScreen,
             sourceApp = "com.eg.android.AlipayGphone",
             occurredAt = 1_797_706_050_000L,
@@ -856,16 +863,18 @@ class LedgerCoreTest {
             相册  拍摄  视频通话  位置
             红包  礼物  转账  收藏
         """.trimIndent()
-        assertFalse(LocalRegexParser.isLivePaymentResultScreen(wechatChatScreen))
+        assertFalse(LiveScreenBillParser.isLivePaymentResultScreen(wechatChatScreen))
 
-        // 4. Password prompt arms cashier watcher without recording prematurely
+        // 4. Password prompt & payment-code page arm cashier watcher without recording prematurely
         val passwordPrompt = """
             请输入支付密码
             微信支付
             ¥ 19.90
         """.trimIndent()
-        assertTrue(LocalRegexParser.hasCashierTriggerHint(passwordPrompt))
-        assertFalse(LocalRegexParser.isLivePaymentResultScreen(passwordPrompt))
+        assertTrue(LiveScreenBillParser.hasCashierTriggerHint(passwordPrompt))
+        assertFalse(LiveScreenBillParser.isLivePaymentResultScreen(passwordPrompt))
+        assertTrue(LiveScreenBillParser.hasCashierTriggerHint("向商家付款\n花呗"))
+        assertFalse(LiveScreenBillParser.isLivePaymentResultScreen("向商家付款\n支付成功\n¥15.00"))
 
         // 5. Multi-item bill list must be rejected
         val billHistoryList = """
@@ -877,7 +886,7 @@ class LedgerCoreTest {
             -13.90
             库迪咖啡
         """.trimIndent()
-        assertFalse(LocalRegexParser.isLivePaymentResultScreen(billHistoryList))
+        assertFalse(LiveScreenBillParser.isLivePaymentResultScreen(billHistoryList))
 
         // 6. Cross-source deduplication: Accessibility capture + manual screenshot 5s later -> 1 bill
         val manualScreenshotFallback = LocalRegexParser.parseFallbackDraft(
@@ -905,7 +914,7 @@ class LedgerCoreTest {
             ￥3.00
             返回商家
         """.trimIndent()
-        val miniBill = LocalRegexParser.parseLiveScreenBill(
+        val miniBill = LiveScreenBillParser.parseLiveScreenBill(
             text = miniAppDescSuccess,
             sourceApp = "com.tencent.mm",
             occurredAt = 1_797_750_000_000L,
@@ -922,7 +931,7 @@ class LedgerCoreTest {
             ￥25.00
             1天内未确认，将退还给对方
         """.trimIndent()
-        val pendingBill = LocalRegexParser.parseLiveScreenBill(
+        val pendingBill = LiveScreenBillParser.parseLiveScreenBill(
             text = transferNoHeadline,
             sourceApp = "com.tencent.mm",
             occurredAt = 1_797_750_010_000L,
@@ -939,7 +948,7 @@ class LedgerCoreTest {
             8.88元
             已存入零钱，可直接消费
         """.trimIndent()
-        val rpBill = LocalRegexParser.parseLiveScreenBill(
+        val rpBill = LiveScreenBillParser.parseLiveScreenBill(
             text = redPacketScreen,
             sourceApp = "com.tencent.mm",
             occurredAt = 1_797_750_020_000L,
@@ -951,7 +960,7 @@ class LedgerCoreTest {
         assertEquals("小李的红包", rpBill.merchant)
 
         // 10. Single WeChat QR Transfer Bill Detail page opened directly via Accessibility (no screenshot)
-        assertFalse(LocalRegexParser.isSingleBillDetailScreen(billHistoryList))
+        assertFalse(LiveScreenBillParser.isSingleBillDetailScreen(billHistoryList))
         val qrTransferDetail = """
             全部账单
             扫二维码付款-给大塱肠粉店
@@ -961,8 +970,8 @@ class LedgerCoreTest {
             支付方式  零钱
             转账单号  1000050001202612200012345678
         """.trimIndent()
-        assertTrue(LocalRegexParser.isSingleBillDetailScreen(qrTransferDetail))
-        val detailBill = LocalRegexParser.parseAccessibilityBillDetail(
+        assertTrue(LiveScreenBillParser.isSingleBillDetailScreen(qrTransferDetail))
+        val detailBill = LiveScreenBillParser.parseAccessibilityBillDetail(
             text = qrTransferDetail,
             sourceApp = "com.tencent.mm",
             occurredAt = 1_797_750_030_000L,
@@ -982,7 +991,7 @@ class LedgerCoreTest {
             付款方式  花呗
             完成
         """.trimIndent()
-        val alipayNewBill = LocalRegexParser.parseLiveScreenBill(
+        val alipayNewBill = LiveScreenBillParser.parseLiveScreenBill(
             text = alipayNewBarePaySuccess,
             sourceApp = "com.eg.android.AlipayGphone",
             occurredAt = 1_797_750_040_000L,
@@ -1003,7 +1012,7 @@ class LedgerCoreTest {
             商品说明  鲍汁猪脚饭
             订单号  2026121922001456781234567890
         """.trimIndent()
-        val alipayDetailBill = LocalRegexParser.parseAccessibilityBillDetail(
+        val alipayDetailBill = LiveScreenBillParser.parseAccessibilityBillDetail(
             text = alipayA11yDetail,
             sourceApp = "com.eg.android.AlipayGphone",
             occurredAt = 1_797_750_050_000L,
@@ -1024,7 +1033,7 @@ class LedgerCoreTest {
             创建时间  2026-12-20 18:10:00
             订单号  2026122020004001110099887766
         """.trimIndent()
-        val alipayTransferBill = LocalRegexParser.parseAccessibilityBillDetail(
+        val alipayTransferBill = LiveScreenBillParser.parseAccessibilityBillDetail(
             text = alipayTransferIncome,
             sourceApp = "com.eg.android.AlipayGphone",
             occurredAt = 1_797_750_060_000L,
@@ -1053,10 +1062,10 @@ class LedgerCoreTest {
             已揽件1  来自中通快递  查看物流详情
             理财  消息  我的
         """.trimIndent()
-        assertFalse(LocalRegexParser.isLivePaymentResultScreen(alipayHomeWithRecentMsg))
-        assertFalse(LocalRegexParser.hasPaymentCompletionHint(alipayHomeWithRecentMsg))
+        assertFalse(LiveScreenBillParser.isLivePaymentResultScreen(alipayHomeWithRecentMsg))
+        assertFalse(LiveScreenBillParser.hasPaymentCompletionHint(alipayHomeWithRecentMsg))
         assertNull(
-            LocalRegexParser.parseLiveScreenBill(
+            LiveScreenBillParser.parseLiveScreenBill(
                 text = alipayHomeWithRecentMsg,
                 sourceApp = "com.eg.android.AlipayGphone",
                 occurredAt = 1_797_778_740_000L,
@@ -1070,8 +1079,8 @@ class LedgerCoreTest {
             美团 付款成功 ¥ 15.50
             46分钟前
         """.trimIndent()
-        assertFalse(LocalRegexParser.isLivePaymentResultScreen(isolatedMsgCard))
-        assertFalse(LocalRegexParser.hasPaymentCompletionHint(isolatedMsgCard))
+        assertFalse(LiveScreenBillParser.isLivePaymentResultScreen(isolatedMsgCard))
+        assertFalse(LiveScreenBillParser.hasPaymentCompletionHint(isolatedMsgCard))
 
         // 3. Meituan delivery progress / order tracking screen ("看一下外卖到哪") must NEVER trigger
         val meituanDeliveryTracking = """
@@ -1085,10 +1094,10 @@ class LedgerCoreTest {
             商品费用  ¥15.50
             合计  ¥15.50
         """.trimIndent()
-        assertFalse(LocalRegexParser.isLivePaymentResultScreen(meituanDeliveryTracking))
-        assertFalse(LocalRegexParser.hasPaymentCompletionHint(meituanDeliveryTracking))
+        assertFalse(LiveScreenBillParser.isLivePaymentResultScreen(meituanDeliveryTracking))
+        assertFalse(LiveScreenBillParser.hasPaymentCompletionHint(meituanDeliveryTracking))
         assertNull(
-            LocalRegexParser.parseLiveScreenBill(
+            LiveScreenBillParser.parseLiveScreenBill(
                 text = meituanDeliveryTracking,
                 sourceApp = "com.sankuai.meituan",
                 occurredAt = 1_797_776_520_000L,
@@ -1106,8 +1115,8 @@ class LedgerCoreTest {
             付款方式  花呗
             订单号  202612202200149988776655
         """.trimIndent()
-        assertFalse(LocalRegexParser.isLivePaymentResultScreen(alipayBillDetail))
-        assertFalse(LocalRegexParser.hasPaymentCompletionHint(alipayBillDetail))
+        assertFalse(LiveScreenBillParser.isLivePaymentResultScreen(alipayBillDetail))
+        assertFalse(LiveScreenBillParser.hasPaymentCompletionHint(alipayBillDetail))
 
         // 5. Same live payment result screen after unlocking phone 10 minutes later produces the same signature
         val liveScreenAt2212 = """
@@ -1126,18 +1135,18 @@ class LedgerCoreTest {
             付款方式  花呗
             完成
         """.trimIndent()
-        assertTrue(LocalRegexParser.isLivePaymentResultScreen(liveScreenAt2212))
+        assertTrue(LiveScreenBillParser.isLivePaymentResultScreen(liveScreenAt2212))
         assertEquals(
-            LocalRegexParser.extractLiveSignatureKey(liveScreenAt2212, "com.eg.android.AlipayGphone"),
-            LocalRegexParser.extractLiveSignatureKey(liveScreenAt2222, "com.eg.android.AlipayGphone")
+            LiveScreenBillParser.extractLiveSignatureKey(liveScreenAt2212, "com.eg.android.AlipayGphone"),
+            LiveScreenBillParser.extractLiveSignatureKey(liveScreenAt2222, "com.eg.android.AlipayGphone")
         )
 
         // 6. Dedicated payment result window whitelist only accepts true payment result activities
-        assertTrue(LocalRegexParser.isDedicatedPaymentResultWindow("com.tencent.mm.plugin.wallet_core.ui.WalletOrderInfoNewUI"))
-        assertTrue(LocalRegexParser.isDedicatedPaymentResultWindow("com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyDetailUI"))
-        assertFalse(LocalRegexParser.isDedicatedPaymentResultWindow("com.eg.android.AlipayGphone.AlipayLogin"))
-        assertFalse(LocalRegexParser.isDedicatedPaymentResultWindow("com.tencent.mm.ui.LauncherUI"))
-        assertFalse(LocalRegexParser.isDedicatedPaymentResultWindow("com.xunmeng.pinduoduo.ui.activity.HomeActivity"))
+        assertTrue(LiveScreenBillParser.isDedicatedPaymentResultWindow("com.tencent.mm.plugin.wallet_core.ui.WalletOrderInfoNewUI"))
+        assertTrue(LiveScreenBillParser.isDedicatedPaymentResultWindow("com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyDetailUI"))
+        assertFalse(LiveScreenBillParser.isDedicatedPaymentResultWindow("com.eg.android.AlipayGphone.AlipayLogin"))
+        assertFalse(LiveScreenBillParser.isDedicatedPaymentResultWindow("com.tencent.mm.ui.LauncherUI"))
+        assertFalse(LiveScreenBillParser.isDedicatedPaymentResultWindow("com.xunmeng.pinduoduo.ui.activity.HomeActivity"))
 
         // 7. WeChat PDD receipt OCR noise ("I服务 。交易详情") must NOT become title; must extract "拼多多"
         val pddWechatReceiptWithOcrNoise = """
@@ -1184,8 +1193,8 @@ class LedgerCoreTest {
             限时无门槛券，月付新客专属  去领取
             完成
         """.trimIndent()
-        assertTrue(LocalRegexParser.isLivePaymentResultScreen(meituanSuccessWithPromos))
-        val meituanPromoBill = LocalRegexParser.parseLiveScreenBill(
+        assertTrue(LiveScreenBillParser.isLivePaymentResultScreen(meituanSuccessWithPromos))
+        val meituanPromoBill = LiveScreenBillParser.parseLiveScreenBill(
             text = meituanSuccessWithPromos,
             sourceApp = "com.eg.android.AlipayGphone",
             occurredAt = 1_797_948_200_000L,
@@ -1199,9 +1208,9 @@ class LedgerCoreTest {
         assertFalse(LocalRegexParser.stripSelfBannerLines(withUpdatedBanner).contains("已改为「餐饮」"))
 
         val yuebaoPromo = "余额宝 收益到账啦 ¥1.23"
-        assertFalse(LocalRegexParser.isLivePaymentResultScreen(yuebaoPromo))
+        assertFalse(LiveScreenBillParser.isLivePaymentResultScreen(yuebaoPromo))
         val creditPromo = "花呗 额度提升 ¥5000.00"
-        assertFalse(LocalRegexParser.isLivePaymentResultScreen(creditPromo))
+        assertFalse(LiveScreenBillParser.isLivePaymentResultScreen(creditPromo))
 
         assertNull(LocalRegexParser.extractProductSummary("商品说明  暂无备注"))
         assertNull(LocalRegexParser.extractProductSummary("商品  XP1526122220100671833876000340"))
@@ -1281,10 +1290,11 @@ class LedgerCoreTest {
         assertNotNull(LocalRegexParser.matchIgnoreKeyword(antFortuneBill, defaults, enabled = true))
         assertNull(LocalRegexParser.matchIgnoreKeyword(antFortuneBill, defaults, enabled = false))
 
-        // 2. Typical Alipay push notification for fund auto-invest / credit repayment
+        // 2. Default 3 keywords cover Ant Fortune, Huabei repayment, and Yu'e Bao transfer-in
+        assertEquals(listOf("蚂蚁财富", "花呗还款", "余额宝转入"), defaults)
         assertEquals(
-            "定投",
-            LocalRegexParser.matchIgnoreKeyword("支付宝：你的标普500定投计划已从余额宝扣款50.00元", defaults)
+            "蚂蚁财富",
+            LocalRegexParser.matchIgnoreKeyword("支付宝：蚂蚁财富定投计划已从余额宝扣款50.00元", defaults)
         )
         assertEquals(
             "花呗还款",
@@ -1357,5 +1367,313 @@ class LedgerCoreTest {
         )
         assertNotNull(aiBill)
         assertEquals("宠物", aiBill!!.category)
+    }
+
+    @Test
+    fun statsAndTimelineDeductRefundsConsistently() {
+        val zone = java.time.ZoneId.of("Asia/Shanghai")
+        val dayMillis = java.time.LocalDate.of(2026, 12, 20).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val bills = listOf(
+            Bill(id = 1L, type = BillType.EXPENSE, amountCent = 20_000L, merchant = "优衣库", category = "购物", occurredAt = dayMillis),
+            Bill(id = 2L, type = BillType.REFUND, amountCent = 20_000L, merchant = "优衣库退款", category = "购物", occurredAt = dayMillis + 1000L),
+            Bill(id = 3L, type = BillType.EXPENSE, amountCent = 3_500L, merchant = "大塱肠粉店", category = "餐饮", occurredAt = dayMillis + 2000L),
+            Bill(id = 4L, type = BillType.REFUND, amountCent = 500L, merchant = "美团退款", category = "餐饮", occurredAt = dayMillis + 3000L),
+            Bill(id = 5L, type = BillType.INCOME, amountCent = 100_000L, merchant = "工资", category = "工资", occurredAt = dayMillis + 4000L)
+        )
+
+        val summary = computePeriodExpenseSummary(bills, periodMode = 0, zone = zone)
+        // Net expense = (200 - 200) + (35 - 5) = 30.00元
+        assertEquals(3_000L, summary.totalExpenseCent)
+        assertEquals(100_000L, summary.totalIncomeCent)
+        // Fully refunded 购物 category should drop out of pie slices; only 餐饮 remains at 100%
+        assertEquals(1, summary.stats.size)
+        assertEquals("餐饮", summary.stats[0].category)
+        assertEquals(3_000L, summary.stats[0].totalCent)
+        assertEquals(1.0f, summary.stats[0].ratio, 0.001f)
+        // Trend bar for 20日 also reflects net 30.00元
+        assertEquals(3_000L, summary.trendBuckets.first { it.label == "20日" }.amountCent)
+
+        // Home timeline daily header also matches net 30.00元
+        val dayHeader = buildBillTimelineRows(bills, zone).filterIsInstance<BillListRow.DayHeader>().single()
+        assertEquals(3_000L, dayHeader.dayExpenseCent)
+    }
+
+    @Test
+    fun fullBackupRoundTripsSettingsWithoutLeakingApiKey() {
+        val originalSettings = AppSettings(
+            apiKey = "sk-secret-do-not-export",
+            monthlyBudgetCent = 350_000L,
+            expenseCategories = listOf("餐饮", "交通", "宠物"),
+            incomeCategories = listOf("工资", "兼职"),
+            recurringBills = listOf(
+                RecurringBill(
+                    id = 9L,
+                    title = "房租",
+                    amountCent = 220_000L,
+                    category = "住房",
+                    dayOfMonth = 10,
+                    includeInBudget = false,
+                    startDate = "2026-12-20"
+                )
+            ),
+            enableAutoIgnore = true,
+            autoIgnoreKeywords = listOf("蚂蚁财富", "标普500")
+        )
+        val json = BackupCodec.exportJson(emptyList(), mapOf("瑞幸" to "餐饮"), originalSettings)
+        assertFalse("API key must never be written into backup JSON", json.contains("sk-secret-do-not-export"))
+
+        val base = AppSettings(apiKey = "local-existing-key")
+        val restored = BackupCodec.parseFullBackup(json, base)
+        assertNotNull(restored.settings)
+        assertEquals("local-existing-key", restored.settings!!.apiKey)
+        assertEquals(350_000L, restored.settings!!.monthlyBudgetCent)
+        assertEquals(listOf("餐饮", "交通", "宠物"), restored.settings!!.expenseCategories)
+        assertEquals(listOf("工资", "兼职"), restored.settings!!.incomeCategories)
+        assertEquals(listOf("蚂蚁财富", "标普500"), restored.settings!!.autoIgnoreKeywords)
+        assertEquals(1, restored.settings!!.recurringBills.size)
+        assertFalse(restored.settings!!.recurringBills[0].includeInBudget)
+
+        // Legacy v1 JSON without "settings" returns settings == null cleanly
+        val v1Json = BackupCodec.exportJson(emptyList(), mapOf("瑞幸" to "餐饮"), settings = null)
+        assertNull(BackupCodec.parseFullBackup(v1Json, base).settings)
+    }
+
+    @Test
+    fun alipayPlatformBillExtractsStoreNameAndSilentlyEnrichesExistingWithoutAdding() {
+        val zone = java.time.ZoneId.systemDefault()
+        val livePaidAt = java.time.LocalDateTime.of(2026, 12, 26, 14, 21, 5)
+            .atZone(zone).toInstant().toEpochMilli()
+
+        // 1. User's actual 14:21 live payment popup (only shows "支付成功 ¥11.00 / 支付方式 支付宝")
+        val livePopup = """
+            14:21
+            支付成功 ¥11.00
+            支付方式  支付宝
+            闪购神券  >
+            您已达标(13/13)次  02:42
+            1次奶茶免单
+            今日下单奖励
+            10元  【元旦限定】无门槛支付券  去领取
+            完成
+        """.trimIndent()
+        val liveBill = LiveScreenBillParser.parseLiveScreenBill(
+            text = livePopup,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = livePaidAt,
+            ruleLookup = { null }
+        )!!
+        assertEquals(1100L, liveBill.amountCent)
+        assertEquals("支付宝", liveBill.merchant)
+
+        // 2. User's actual Alipay bill detail page (both single-line OCR and wrapped-label Accessibility layouts)
+        val alipayMeituanDetailOcr = """
+            14:40  配送中  15分钟送达  5G  42
+            <  账单详情  全部账单
+            美团
+            -11.00
+            交易成功
+            支付时间  2026-12-26 14:20:55
+            付款方式  花呗  >
+            商品说明  爷爷不泡茶（广州萝岗锐丰中心店）-美团
+            App-261226111003000013026760159763
+            07
+            支付奖励  立即领取2积分
+            收款方全称  北京三快在线科技有限公司
+            订单号  2026122623001435531409364560
+            商家订单号  20261226142050U87946284524893973
+            账单分类  餐饮美食  >
+        """.trimIndent()
+
+        // Screenshot OCR path extracts "美团 · 爷爷不泡茶" (branch parentheses stripped)
+        val shotBill = LocalRegexParser.parseFallbackDraft(
+            text = alipayMeituanDetailOcr,
+            source = BillSource.SCREENSHOT,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = livePaidAt + 1_200_000L,
+            ruleLookup = { null }
+        )!!
+        assertEquals("美团 · 爷爷不泡茶", shotBill.merchant)
+        assertEquals("", shotBill.summary)
+        assertEquals(1100L, shotBill.amountCent)
+        assertEquals("餐饮", shotBill.category)
+
+        // Screenshot merging over an earlier ACCESSIBILITY generic bill upgrades merchant & category
+        val mergedFromShot = BillDeduplicator.mergeIfDuplicate(
+            incoming = shotBill.copy(isDraft = false),
+            recentCandidates = listOf(liveBill.copy(id = 401L, category = "购物"))
+        )!!
+        assertEquals(401L, mergedFromShot.id)
+        assertEquals("美团 · 爷爷不泡茶", mergedFromShot.merchant)
+        assertEquals("", mergedFromShot.summary)
+        assertEquals("餐饮", mergedFromShot.category)
+
+        // Accessibility single-bill detail layout where multi-line "商品说明" sits on the next line
+        val alipayMeituanDetailA11y = """
+            <  账单详情  全部账单
+            美团
+            -11.00  支出11.00元
+            交易成功
+            支付时间  2026-12-26 14:20:55
+            付款方式  花呗
+            商品说明
+            爷爷不泡茶（广州萝岗锐丰中心店）-美团App-26122611100300001302676015976307
+            收款方全称  北京三快在线科技有限公司
+            订单号  2026122623001435531409364560
+            账单分类  餐饮美食
+        """.trimIndent()
+        assertTrue(LiveScreenBillParser.isSingleBillDetailScreen(alipayMeituanDetailA11y))
+        val detailBill = LiveScreenBillParser.parseAccessibilityBillDetail(
+            text = alipayMeituanDetailA11y,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = livePaidAt + 86_400_000L, // Viewed the next day!
+            ruleLookup = { null }
+        )!!
+        assertEquals("美团 · 爷爷不泡茶", detailBill.merchant)
+        assertEquals("餐饮", detailBill.category)
+
+        // Silent enrichment matches the existing live bill even when opened days later (uses detail payment timestamp)
+        val existingGeneric = liveBill.copy(id = 501L, merchant = "支付宝支付", category = "购物")
+        val target = BillDeduplicator.selectEnrichableTarget(detailBill, listOf(existingGeneric))
+        assertNotNull(target)
+        assertEquals(501L, target!!.id)
+        val enriched = BillDeduplicator.buildEnrichedBill(target, detailBill)
+        assertEquals("美团 · 爷爷不泡茶", enriched.merchant)
+        assertEquals("餐饮", enriched.category)
+        assertTrue(enriched.rawText.contains("2026122623001435531409364560"))
+
+        // Also upgrades platform-only "美团" -> "美团 · 爷爷不泡茶"
+        val existingPlatformOnly = liveBill.copy(id = 502L, merchant = "美团", category = "餐饮")
+        val target2 = BillDeduplicator.selectEnrichableTarget(detailBill, listOf(existingPlatformOnly))
+        assertNotNull(target2)
+        assertEquals("美团 · 爷爷不泡茶", BillDeduplicator.buildEnrichedBill(target2!!, detailBill).merchant)
+
+        // Safety locks:
+        // (a) No existing bill -> returns null (never inserts)
+        assertNull(BillDeduplicator.selectEnrichableTarget(detailBill, emptyList()))
+        // (b) Existing bill already has concrete merchant -> never overwrites
+        val alreadyConcrete = existingGeneric.copy(id = 503L, merchant = "美团 · 爷爷不泡茶")
+        assertNull(BillDeduplicator.selectEnrichableTarget(detailBill, listOf(alreadyConcrete)))
+        // (c) Manual bill -> never overwrites user's manual note
+        val manualBill = existingGeneric.copy(id = 504L, source = BillSource.MANUAL, merchant = "美团")
+        assertNull(BillDeduplicator.selectEnrichableTarget(detailBill, listOf(manualBill)))
+        // (d) Two ambiguous generic bills within 3 minutes -> skips rather than guessing wrong
+        val ambiguous = listOf(
+            existingGeneric.copy(id = 505L),
+            existingGeneric.copy(id = 506L, occurredAt = livePaidAt + 30_000L)
+        )
+        assertNull(BillDeduplicator.selectEnrichableTarget(detailBill, ambiguous))
+        // (e) Pure order code in 商品说明 falls back cleanly to "美团"
+        val noStoreDetail = """
+            <  账单详情  全部账单
+            美团
+            -11.00
+            交易成功
+            支付时间  2026-12-26 14:20:55
+            商品说明  美团订单-26122611100300001302676015976307
+            订单号  2026122623001435531409364561
+        """.trimIndent()
+        val noStoreParsed = LiveScreenBillParser.parseAccessibilityBillDetail(
+            text = noStoreDetail,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = livePaidAt,
+            ruleLookup = { null }
+        )!!
+        assertEquals("美团", noStoreParsed.merchant)
+
+        // (f) Ele.me leading-platform format also works cleanly
+        val eleDetail = """
+            <  账单详情  全部账单
+            饿了么
+            -22.50
+            交易成功
+            支付时间  2026-12-26 12:10:00
+            商品说明  饿了么-瑞幸咖啡(科学城店)
+            订单号  2026122623001435531409364599
+        """.trimIndent()
+        val eleParsed = LiveScreenBillParser.parseAccessibilityBillDetail(
+            text = eleDetail,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = livePaidAt,
+            ruleLookup = { null }
+        )!!
+        assertEquals("饿了么 · 瑞幸咖啡", eleParsed.merchant)
+
+        // (g) Collapsed Alipay detail screen WITHOUT 订单号 and WITHOUT 收款方全称 still enriches cleanly
+        val collapsedMinimalDetail = """
+            美团
+            -11.00
+            交易成功
+            支付时间  2026-12-26 14:20:55
+            付款方式  花呗
+            商品说明  爷爷不泡茶（广州萝岗锐丰中心店）-美团App-26122611100300001302676015976307
+        """.trimIndent()
+        assertTrue(LiveScreenBillParser.isSingleBillDetailScreen(collapsedMinimalDetail))
+        val minimalParsed = LiveScreenBillParser.parseAccessibilityBillDetail(
+            text = collapsedMinimalDetail,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = livePaidAt + 7_200_000L,
+            ruleLookup = { null }
+        )!!
+        assertEquals("美团 · 爷爷不泡茶", minimalParsed.merchant)
+        assertEquals("", minimalParsed.summary)
+        val minimalTarget = BillDeduplicator.selectEnrichableTarget(minimalParsed, listOf(existingGeneric))
+        assertNotNull(minimalTarget)
+        assertEquals(501L, minimalTarget!!.id)
+
+        // Reordered Alipay XRiver layout where wrapped value sits slightly above "商品说明"
+        // must NEVER treat "支付奖励  立即领取2积分" as the product summary
+        val reorderedDetail = """
+            美团
+            -11.00
+            交易成功
+            支付时间  2026-12-26 14:20:55
+            付款方式  花呗
+            爷爷不泡茶（广州萝岗锐丰中心店）-美团App-26122611100300001302676015976307
+            商品说明
+            支付奖励  立即领取2积分
+            收款方全称  北京三快在线科技有限公司
+        """.trimIndent()
+        assertNull(LocalRegexParser.extractProductSummary(reorderedDetail))
+
+        // Edit screen never repeats redundant summary/order codes after enhanced platform merchant
+        assertFalse(
+            shouldAppendSummaryToNote(
+                "美团 · 爷爷不泡茶",
+                "爷爷不泡茶（广州萝岗锐丰中心店）-美团App-26122611100300001302676015976307"
+            )
+        )
+        assertFalse(shouldAppendSummaryToNote("美团 · 爷爷不泡茶", "支付成功页自动识别"))
+        assertTrue(shouldAppendSummaryToNote("库迪咖啡", "高山抹茶清爽椰（共1件）"))
+    }
+
+    @Test
+    fun homeMonthRangeStartsAtEarliestBillMonthAndCapsOutliers() {
+        val current = java.time.YearMonth.of(2026, 12)
+        // No bills or only current-month bills -> stays locked to current month (no empty history pages)
+        val emptyRange = computeHomeMonthRange(null, current)
+        assertEquals(listOf(current), emptyRange)
+        assertEquals(listOf(current), computeHomeMonthRange(current, current))
+
+        // Adding an October bill unlocks exactly Oct..Dec (cannot swipe past Oct)
+        val octRange = computeHomeMonthRange(java.time.YearMonth.of(2026, 10), current)
+        assertEquals(
+            listOf(
+                java.time.YearMonth.of(2026, 10),
+                java.time.YearMonth.of(2026, 11),
+                java.time.YearMonth.of(2026, 12)
+            ),
+            octRange
+        )
+
+        // Older history expands cleanly
+        val expanded = computeHomeMonthRange(java.time.YearMonth.of(2025, 3), current)
+        assertEquals(java.time.YearMonth.of(2025, 3), expanded.first())
+        assertEquals(current, expanded.last())
+        assertEquals(22, expanded.size)
+
+        // Bogus ultra-old timestamps (e.g. 1970-01) are capped at 120 months lookback
+        val capped = computeHomeMonthRange(java.time.YearMonth.of(1970, 1), current)
+        assertEquals(current.minusMonths(120), capped.first())
+        assertEquals(current, capped.last())
     }
 }
