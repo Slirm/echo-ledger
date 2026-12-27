@@ -5,12 +5,13 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.example.snapledger.domain.LocalRegexParser
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 // shortcut: uses platform SQLiteOpenHelper directly instead of Room/KSP to avoid AGP 9.5 + Kotlin 2.2 plugin friction; migrate to Room only if schema migrations grow complex
-class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "snap_ledger.db", null, 3) {
+class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "snap_ledger.db", null, 4) {
 
     private val lock = Any()
     private val _bills = MutableStateFlow<List<Bill>>(emptyList())
@@ -21,6 +22,9 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
 
     private val _merchantRules = MutableStateFlow<List<MerchantRule>>(emptyList())
     val merchantRulesFlow: StateFlow<List<MerchantRule>> = _merchantRules.asStateFlow()
+
+    @Volatile
+    private var billsLoaded = false
 
     @Volatile
     private var rulesLoaded = false
@@ -42,12 +46,14 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
                 raw_text TEXT NOT NULL DEFAULT '',
                 is_draft INTEGER NOT NULL DEFAULT 0,
                 include_in_budget INTEGER NOT NULL DEFAULT 1,
-                platform_tag TEXT NOT NULL DEFAULT ''
+                platform_tag TEXT NOT NULL DEFAULT '',
+                tx_id TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX idx_bills_occurred_at ON bills(occurred_at DESC)")
         db.execSQL("CREATE INDEX idx_bills_dedup ON bills(amount_cent, type, occurred_at)")
+        db.execSQL("CREATE INDEX idx_bills_tx_id ON bills(tx_id)")
 
         db.execSQL(
             """
@@ -85,23 +91,97 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
                 db.execSQL("ALTER TABLE bills ADD COLUMN platform_tag TEXT NOT NULL DEFAULT ''")
             }
         }
+        if (oldVersion < 4) {
+            runCatching {
+                db.execSQL("ALTER TABLE bills ADD COLUMN tx_id TEXT NOT NULL DEFAULT ''")
+            }
+            runCatching {
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_bills_tx_id ON bills(tx_id)")
+            }
+            runCatching {
+                db.rawQuery("SELECT id, raw_text FROM bills WHERE raw_text != ''", null).use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getLong(0)
+                        val raw = c.getString(1).orEmpty()
+                        val txId = LocalRegexParser.extractTransactionId(raw)
+                        if (!txId.isNullOrBlank()) {
+                            db.execSQL("UPDATE bills SET tx_id = ? WHERE id = ?", arrayOf<Any>(txId, id))
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun insertBill(bill: Bill): Long = synchronized(lock) {
         val id = writableDatabase.insert("bills", null, bill.toContentValues())
-        refreshBillsLocked()
+        if (id > 0L) {
+            val stored = bill.copy(id = id)
+            if (billsLoaded) {
+                _bills.value = (_bills.value + stored)
+                    .sortedWith(compareByDescending<Bill> { it.occurredAt }.thenByDescending { it.id })
+            } else {
+                refreshBillsLocked()
+            }
+        }
         id
     }
 
     fun updateBill(bill: Bill): Unit = synchronized(lock) {
         writableDatabase.update("bills", bill.toContentValues(), "id = ?", arrayOf(bill.id.toString()))
-        refreshBillsLocked()
+        if (billsLoaded) {
+            val current = _bills.value
+            var changedOrder = false
+            val updated = current.map {
+                if (it.id == bill.id) {
+                    if (it.occurredAt != bill.occurredAt) changedOrder = true
+                    bill
+                } else it
+            }
+            _bills.value = if (changedOrder) {
+                updated.sortedWith(compareByDescending<Bill> { it.occurredAt }.thenByDescending { it.id })
+            } else updated
+        } else {
+            refreshBillsLocked()
+        }
     }
 
     fun deleteBill(id: Long): Int = synchronized(lock) {
         val deleted = writableDatabase.delete("bills", "id = ?", arrayOf(id.toString()))
-        refreshBillsLocked()
+        if (deleted > 0) {
+            if (billsLoaded) {
+                _bills.value = _bills.value.filterNot { it.id == id }
+            } else {
+                refreshBillsLocked()
+            }
+        }
         deleted
+    }
+
+    fun findByTxId(
+        txId: String,
+        amountCent: Long? = null,
+        type: BillType? = null
+    ): List<Bill> = synchronized(lock) {
+        if (txId.isBlank()) return emptyList()
+        val clauses = mutableListOf("tx_id = ?")
+        val args = mutableListOf(txId)
+        if (amountCent != null) {
+            clauses.add("amount_cent = ?")
+            args.add(amountCent.toString())
+        }
+        if (type != null) {
+            clauses.add("type = ?")
+            args.add(type.name)
+        }
+        readableDatabase.rawQuery(
+            "SELECT * FROM bills WHERE ${clauses.joinToString(" AND ")} ORDER BY occurred_at DESC",
+            args.toTypedArray()
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) add(c.toBill())
+            }
+        }
     }
 
     fun getBill(id: Long): Bill? = synchronized(lock) {
@@ -278,6 +358,7 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
 
     private fun refreshBillsLocked() {
         _bills.value = queryAllBillsLocked()
+        billsLoaded = true
     }
 
     private fun refreshPendingCountLocked() {
@@ -330,6 +411,7 @@ class LedgerDb(context: Context) : SQLiteOpenHelper(context.applicationContext, 
         put("is_draft", if (isDraft) 1 else 0)
         put("include_in_budget", if (includeInBudget) 1 else 0)
         put("platform_tag", platformTag)
+        put("tx_id", LocalRegexParser.extractTransactionId(rawText).orEmpty())
     }
 
     private fun Cursor.toBill(): Bill {

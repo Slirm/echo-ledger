@@ -2,6 +2,7 @@ package com.example.snapledger.notification
 
 import android.accessibilityservice.AccessibilityService
 import android.animation.ValueAnimator
+import android.app.Dialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Canvas
@@ -11,7 +12,6 @@ import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -25,6 +25,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewOutlineProvider
+import android.view.Window
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
@@ -32,25 +33,37 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.asAndroidPath
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.VectorGroup
+import androidx.compose.ui.graphics.vector.VectorPath
+import androidx.compose.ui.graphics.vector.toPath
 import com.example.snapledger.MainActivity
 import com.example.snapledger.SnapLedgerApp
 import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillType
-import com.example.snapledger.data.DEFAULT_CATEGORIES
-import com.example.snapledger.data.INCOME_CATEGORIES
 import com.example.snapledger.data.formatCent
+import com.example.snapledger.ui.categoryAccentColor
+import com.example.snapledger.ui.categoryIcon
+import com.example.snapledger.ui.categoryVisualStyle
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
- * Refined matte charcoal-slate floating toast rendered via AccessibilityService's
- * TYPE_ACCESSIBILITY_OVERLAY — modeled directly after SnapLedger's Charcoal Mist Minimal
- * design system (high contrast over white payment screens, zero extra permissions,
- * inline 1-tap category picker, and subtle countdown hairline).
+ * Real frosted-glass floating banner hosted in an Accessibility Overlay Dialog Window:
+ * - Uses Android 12+ Window.setBackgroundBlurRadius() clipped to the rounded card outline
+ *   for genuine Gaussian blur (falls back to higher-opacity frosted milk white if blur is off)
+ * - Top-left inside capsule toggle [ 支出 | 收入 ]
+ * - Exact same Solar Bold Duotone icon & subtle flat-gradient badge as the main app
+ * - Pale airy sky-blue gradient countdown hairline along the bottom edge
  */
 class BillFloatingBanner(private val service: AccessibilityService) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var currentContainer: View? = null
+    private var currentDialog: Dialog? = null
+    private var currentCard: View? = null
     private var autoDismissRunnable: Runnable? = null
     private var progressAnimator: ValueAnimator? = null
 
@@ -65,41 +78,52 @@ class BillFloatingBanner(private val service: AccessibilityService) {
     fun dismissImmediate() {
         mainHandler.post {
             cancelTimers()
-            removeCurrentView()
+            removeCurrentDialog()
         }
     }
 
-    private fun showOnMainThread(bill: Bill, merged: Boolean): Boolean {
+    private fun showOnMainThread(bill: Bill, @Suppress("UNUSED_PARAMETER") merged: Boolean): Boolean {
         return runCatching {
             val wm = service.getSystemService(WindowManager::class.java) ?: return false
             cancelTimers()
-            removeCurrentView()
+            removeCurrentDialog()
 
             var activeBill = bill
-            val cardRadiusPx = dp(20).toFloat()
+            val originalType = bill.type
+            val originalCategory = bill.category
+            val cardRadiusPx = dp(22).toFloat()
+            val canCrossWindowBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && wm.isCrossWindowBlurEnabled
 
-            val outerHost = FrameLayout(service).apply {
-                val hPad = dp(14)
-                val topPad = getStatusBarHeight(service) + dp(8)
-                setPadding(hPad, topPad, hPad, dp(14))
-                clipToPadding = false
-                clipChildren = false
+            // Window-level frosted background so Android 12+ setBackgroundBlurRadius clips cleanly to 22dp corners
+            val frostedWindowBg = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                if (canCrossWindowBlur) {
+                    intArrayOf(
+                        Color.parseColor("#E3FFFFFF"),
+                        Color.parseColor("#D9F3F7FE"),
+                        Color.parseColor("#E0F0F5FC")
+                    )
+                } else {
+                    intArrayOf(
+                        Color.parseColor("#F5FFFFFF"),
+                        Color.parseColor("#F0F4F8FF"),
+                        Color.parseColor("#F3EFF4FB")
+                    )
+                }
+            ).apply {
+                cornerRadius = cardRadiusPx
+                setStroke(dp(1), Color.parseColor("#F0FFFFFF"))
             }
 
-            // Card container clipped to rounded rectangle so the bottom countdown hairline sits flush
+            val dialog = Dialog(service, android.R.style.Theme_Translucent_NoTitleBar).apply {
+                requestWindowFeature(Window.FEATURE_NO_TITLE)
+                setCancelable(false)
+                setCanceledOnTouchOutside(false)
+            }
+
+            // Card content view clipped to the exact same rounded rectangle so bottom countdown bar stays flush
             val card = LinearLayout(service).apply {
                 orientation = LinearLayout.VERTICAL
-                background = GradientDrawable(
-                    GradientDrawable.Orientation.TL_BR,
-                    intArrayOf(
-                        Color.parseColor("#323744"),
-                        Color.parseColor("#252933")
-                    )
-                ).apply {
-                    cornerRadius = cardRadiusPx
-                    setStroke(dp(1), Color.parseColor("#1FFFFFFF"))
-                }
-                elevation = dp(18).toFloat()
                 outlineProvider = object : ViewOutlineProvider() {
                     override fun getOutline(view: View, outline: Outline) {
                         outline.setRoundRect(0, 0, view.width, view.height, cardRadiusPx)
@@ -118,7 +142,7 @@ class BillFloatingBanner(private val service: AccessibilityService) {
                     }
                     MotionEvent.ACTION_MOVE -> {
                         if (touchDownY - ev.rawY > dp(18)) {
-                            animateOutAndRemove(outerHost)
+                            animateOutAndDismiss(dialog, card)
                             true
                         } else false
                     }
@@ -128,36 +152,84 @@ class BillFloatingBanner(private val service: AccessibilityService) {
 
             val body = LinearLayout(service).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), dp(14), dp(16), dp(12))
+                setPadding(dp(16), dp(12), dp(16), dp(12))
             }
 
-            // ===== Row 1: [Icon Badge] [Merchant Title] [Tabular Amount] =====
+            // ===== Bottom edge countdown bar (soft pale sky-blue tech gradient) =====
+            val progressTrack = FrameLayout(service).apply {
+                setBackgroundColor(Color.parseColor("#100F172A"))
+            }
+            val progressFill = View(service).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(
+                        Color.parseColor("#BAE6FD"),
+                        Color.parseColor("#7DD3FC"),
+                        Color.parseColor("#93C5FD"),
+                        Color.parseColor("#A5F3FC")
+                    )
+                )
+                pivotX = 0f
+            }
+            progressTrack.addView(
+                progressFill,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+
+            // ===== Row 0 (Inside top-left): Capsule pill for active tab [ (支出)  收入 ] =====
+            val toggleRow = LinearLayout(service).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                clipChildren = false
+                clipToPadding = false
+            }
+
+            val expenseTab = TextView(service).apply {
+                text = "支出"
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(14), dp(5), dp(14), dp(5))
+            }
+            val incomeTab = TextView(service).apply {
+                text = "收入"
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(14), dp(5), dp(14), dp(5))
+            }
+
+            toggleRow.addView(expenseTab)
+            toggleRow.addView(
+                incomeTab,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
+            )
+
+            // ===== Row 1: [Solar Duotone Icon on Subtle Gradient Circle] [Merchant] [Amount] =====
             val row1 = LinearLayout(service).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
 
-            val iconContainer = FrameLayout(service).apply {
-                background = roundedBg(
-                    fillColor = Color.parseColor("#1AFFFFFF"),
-                    radiusPx = dp(19).toFloat()
-                )
-            }
+            val iconContainer = FrameLayout(service)
             val iconView = ImageView(service).apply {
-                setImageDrawable(CategoryGlyphDrawable(activeBill.category, Color.WHITE))
-                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                scaleType = ImageView.ScaleType.FIT_CENTER
             }
             iconContainer.addView(
                 iconView,
-                FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
+                FrameLayout.LayoutParams(dp(21.5f), dp(21.5f), Gravity.CENTER)
             )
             row1.addView(iconContainer, LinearLayout.LayoutParams(dp(38), dp(38)))
 
             val titleView = TextView(service).apply {
-                text = activeBill.merchant.ifBlank { "自动记账" }
+                text = activeBill.merchant.ifBlank { "记账提醒" }
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                setTextColor(Color.WHITE)
+                setTextColor(Color.parseColor("#111827"))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setPadding(dp(12), 0, dp(10), 0)
@@ -167,18 +239,10 @@ class BillFloatingBanner(private val service: AccessibilityService) {
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             )
 
-            val sign = if (activeBill.type == BillType.EXPENSE) "-" else "+"
-            val amountColor = when (activeBill.type) {
-                BillType.EXPENSE -> Color.WHITE
-                BillType.INCOME -> Color.parseColor("#34D399")
-                BillType.REFUND -> Color.parseColor("#60A5FA")
-            }
             val amountView = TextView(service).apply {
-                text = "${sign}¥${formatCent(activeBill.amountCent)}"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 fontFeatureSettings = "tnum"
-                setTextColor(amountColor)
                 maxLines = 1
             }
             row1.addView(
@@ -191,7 +255,7 @@ class BillFloatingBanner(private val service: AccessibilityService) {
 
             // Tap row 1 to open full edit sheet inside SnapLedger
             row1.setOnClickListener {
-                animateOutAndRemove(outerHost)
+                animateOutAndDismiss(dialog, card)
                 runCatching {
                     val editIntent = Intent(service, MainActivity::class.java).apply {
                         action = Intent.ACTION_VIEW
@@ -206,32 +270,16 @@ class BillFloatingBanner(private val service: AccessibilityService) {
                 }
             }
 
-            // ===== Row 2: [Green Dot] [Status · Category · PayMethod] [改分类] [撤销] =====
+            // ===== Row 2: [Category · PayMethod] [撤销] =====
             val row2 = LinearLayout(service).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
 
-            val statusDot = View(service).apply {
-                background = roundedBg(
-                    fillColor = if (activeBill.isDraft) Color.parseColor("#F59E0B") else Color.parseColor("#10B981"),
-                    radiusPx = dp(4).toFloat()
-                )
-            }
-            row2.addView(
-                statusDot,
-                LinearLayout.LayoutParams(dp(6), dp(6)).apply { marginEnd = dp(7) }
-            )
-
-            val prefixLabel = when {
-                activeBill.isDraft -> "草稿待精修"
-                merged -> "已合并记账"
-                else -> "已自动记账"
-            }
             val subtitleView = TextView(service).apply {
-                text = buildSubtitle(prefixLabel, activeBill.category, activeBill.payMethod)
+                text = buildSubtitle(activeBill.category, activeBill.payMethod)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(Color.parseColor("#A8FFFFFF"))
+                setTextColor(Color.parseColor("#4B5563"))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
@@ -242,184 +290,145 @@ class BillFloatingBanner(private val service: AccessibilityService) {
                 }
             )
 
-            // Bottom edge countdown hairline
-            val progressTrack = FrameLayout(service).apply {
-                setBackgroundColor(Color.parseColor("#14FFFFFF"))
-            }
-            val progressFill = View(service).apply {
-                setBackgroundColor(
-                    if (activeBill.isDraft) Color.parseColor("#F59E0B") else Color.parseColor("#10B981")
-                )
-                pivotX = 0f
-            }
-            progressTrack.addView(
-                progressFill,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            )
-
-            // Expandable 2-row category picker (hidden until "改分类" is tapped)
-            val categorySection = LinearLayout(service).apply {
-                orientation = LinearLayout.VERTICAL
-                visibility = View.GONE
-            }
-            val divider = View(service).apply {
-                setBackgroundColor(Color.parseColor("#1AFFFFFF"))
-            }
-            categorySection.addView(
-                divider,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(1)
-                ).apply {
-                    topMargin = dp(12)
-                    bottomMargin = dp(11)
-                }
-            )
-            val categoryGrid = LinearLayout(service).apply {
-                orientation = LinearLayout.VERTICAL
-            }
-            categorySection.addView(categoryGrid)
-
-            lateinit var switchCatBtn: TextView
-
-            fun styleSwitchCatButton(expanded: Boolean) {
-                if (expanded) {
-                    switchCatBtn.setTextColor(Color.parseColor("#93C5FD"))
-                    switchCatBtn.background = roundedBg(
-                        fillColor = Color.parseColor("#383B82F6"),
-                        radiusPx = dp(14).toFloat(),
-                        strokeWidthPx = dp(1),
-                        strokeColor = Color.parseColor("#5560A5FA")
-                    )
-                } else {
-                    switchCatBtn.setTextColor(Color.parseColor("#E6FFFFFF"))
-                    switchCatBtn.background = roundedBg(
-                        fillColor = Color.parseColor("#1AFFFFFF"),
-                        radiusPx = dp(14).toFloat()
-                    )
-                }
-            }
-
-            fun rebuildCategoryChips() {
-                categoryGrid.removeAllViews()
-                val baseCats = SnapLedgerApp.settings.current().categoriesForType(activeBill.type)
-                val cats = if (activeBill.category.isNotBlank() && activeBill.category !in baseCats) {
-                    baseCats + activeBill.category
-                } else baseCats
-                val cols = 5
-                for (rowCats in cats.chunked(cols)) {
-                    val chipRow = LinearLayout(service).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                    }
-                    rowCats.forEachIndexed { idx, cat ->
-                        val isSelected = cat == activeBill.category
-                        val chip = TextView(service).apply {
-                            text = cat
-                            gravity = Gravity.CENTER
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                            typeface = if (isSelected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                            setTextColor(
-                                if (isSelected) Color.parseColor("#34D399") else Color.parseColor("#D8FFFFFF")
-                            )
-                            setPadding(dp(4), dp(7), dp(4), dp(7))
-                            background = if (isSelected) {
-                                roundedBg(
-                                    fillColor = Color.parseColor("#3310B981"),
-                                    radiusPx = dp(15).toFloat(),
-                                    strokeWidthPx = dp(1),
-                                    strokeColor = Color.parseColor("#B310B981")
-                                )
-                            } else {
-                                roundedBg(
-                                    fillColor = Color.parseColor("#14FFFFFF"),
-                                    radiusPx = dp(15).toFloat()
-                                )
-                            }
-                            setOnClickListener {
-                                val updated = activeBill.copy(category = cat)
-                                activeBill = updated
-                                SnapLedgerApp.db.updateBill(updated)
-                                iconView.setImageDrawable(CategoryGlyphDrawable(cat, Color.WHITE))
-                                statusDot.background = roundedBg(Color.parseColor("#10B981"), dp(4).toFloat())
-                                subtitleView.text = "已改为「$cat」"
-                                subtitleView.setTextColor(Color.parseColor("#34D399"))
-                                categorySection.visibility = View.GONE
-                                styleSwitchCatButton(false)
-                                progressTrack.visibility = View.VISIBLE
-                                scheduleDismiss(outerHost, progressFill, 1_100L)
-                            }
-                        }
-                        chipRow.addView(
-                            chip,
-                            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                                if (idx > 0) marginStart = dp(6)
-                            }
-                        )
-                    }
-                    repeat((cols - rowCats.size).coerceAtLeast(0)) {
-                        chipRow.addView(
-                            View(service),
-                            LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(6) }
-                        )
-                    }
-                    categoryGrid.addView(
-                        chipRow,
-                        LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply { if (categoryGrid.childCount > 0) topMargin = dp(7) }
-                    )
-                }
-            }
-
-            switchCatBtn = TextView(service).apply {
-                text = "改分类"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setPadding(dp(12), dp(5), dp(12), dp(5))
-                setOnClickListener {
-                    if (categorySection.visibility == View.VISIBLE) {
-                        categorySection.visibility = View.GONE
-                        styleSwitchCatButton(false)
-                        progressTrack.visibility = View.VISIBLE
-                        scheduleDismiss(outerHost, progressFill, 3_000L)
-                    } else {
-                        cancelTimers()
-                        progressTrack.visibility = View.GONE
-                        rebuildCategoryChips()
-                        categorySection.visibility = View.VISIBLE
-                        styleSwitchCatButton(true)
-                    }
-                }
-            }
-            styleSwitchCatButton(false)
-
             val undoBtn = TextView(service).apply {
                 text = "撤销"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(Color.parseColor("#8CFFFFFF"))
-                setPadding(dp(8), dp(5), dp(2), dp(5))
+                setTextColor(Color.parseColor("#111827"))
+                setPadding(dp(12), dp(5), dp(12), dp(5))
+                background = roundedBg(
+                    fillColor = Color.parseColor("#100F172A"),
+                    radiusPx = dp(999).toFloat()
+                )
                 setOnClickListener {
-                    if (activeBill.id > 0L) {
-                        SnapLedgerApp.db.deleteBill(activeBill.id)
+                    val idToDelete = activeBill.id
+                    if (idToDelete > 0L) {
+                        SnapLedgerApp.appScope.launch {
+                            SnapLedgerApp.db.deleteBill(idToDelete)
+                        }
                     }
-                    animateOutAndRemove(outerHost)
+                    animateOutAndDismiss(dialog, card)
+                }
+            }
+            row2.addView(undoBtn)
+
+            fun styleToggleTab(tab: TextView, selected: Boolean) {
+                if (selected) {
+                    tab.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    tab.setTextColor(Color.parseColor("#111827"))
+                    tab.background = GradientDrawable(
+                        GradientDrawable.Orientation.TL_BR,
+                        intArrayOf(
+                            Color.parseColor("#FFFFFFFF"),
+                            Color.parseColor("#F5F8FF")
+                        )
+                    ).apply {
+                        cornerRadius = dp(999).toFloat()
+                        setStroke(dp(0.8f), Color.parseColor("#1A0F172A"))
+                    }
+                    tab.elevation = dp(3).toFloat()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        tab.outlineAmbientShadowColor = Color.parseColor("#180F172A")
+                        tab.outlineSpotShadowColor = Color.parseColor("#242563EB")
+                    }
+                } else {
+                    tab.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                    tab.setTextColor(Color.parseColor("#6B7280"))
+                    tab.background = null
+                    tab.elevation = 0f
                 }
             }
 
-            row2.addView(switchCatBtn)
-            row2.addView(
-                undoBtn,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginStart = dp(4) }
-            )
+            fun renderBillState() {
+                val isExpense = activeBill.type == BillType.EXPENSE
+                styleToggleTab(expenseTab, isExpense)
+                styleToggleTab(incomeTab, !isExpense)
 
+                val sign = if (isExpense) "-" else "+"
+                val amountColor = if (isExpense) {
+                    Color.parseColor("#111827")
+                } else {
+                    Color.parseColor("#059669")
+                }
+                amountView.text = "${sign}¥${formatCent(activeBill.amountCent)}"
+                amountView.setTextColor(amountColor)
+
+                // Scheme C: soft glassy squircle + crisp white highlight rim + two-color Solar Duotone icon
+                val style = categoryVisualStyle(activeBill.category)
+                val squircleRadius = dp(13).toFloat()
+                iconContainer.background = GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(
+                        style.bgTopLeft.toArgb(),
+                        style.bgBottomRight.toArgb()
+                    )
+                ).apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = squircleRadius
+                    setStroke(dp(1), Color.parseColor("#E6FFFFFF"))
+                }
+                iconContainer.elevation = dp(2.5f).toFloat()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    iconContainer.outlineAmbientShadowColor = withAlpha(style.primary.toArgb(), 0.14f)
+                    iconContainer.outlineSpotShadowColor = withAlpha(style.primary.toArgb(), 0.22f)
+                }
+                val vector = categoryIcon(activeBill.category, activeBill.merchant)
+                iconView.setImageDrawable(
+                    ComposeVectorDrawable(
+                        vector = vector,
+                        primaryArgb = style.primary.toArgb(),
+                        secondaryArgb = style.secondary.toArgb()
+                    )
+                )
+
+                subtitleView.text = buildSubtitle(activeBill.category, activeBill.payMethod)
+            }
+
+            fun switchType(targetType: BillType) {
+                val currentlyExpense = activeBill.type == BillType.EXPENSE
+                val targetIsExpense = targetType == BillType.EXPENSE
+                if (currentlyExpense == targetIsExpense) return
+
+                val settings = SnapLedgerApp.settings.current()
+                val validCats = settings.categoriesForType(targetType)
+                val nextCategory = when {
+                    targetType == originalType -> originalCategory
+                    activeBill.category in validCats -> activeBill.category
+                    targetType == BillType.INCOME -> validCats.firstOrNull { it == "其它收入" } ?: validCats.firstOrNull() ?: "其它收入"
+                    else -> validCats.firstOrNull {
+                        it == "饮料" && (activeBill.merchant.contains("咖啡") ||
+                            activeBill.merchant.contains("luckin", ignoreCase = true) ||
+                            activeBill.merchant.contains("茶") ||
+                            activeBill.merchant.contains("奶"))
+                    }
+                        ?: validCats.firstOrNull { it == "餐饮" }
+                        ?: validCats.firstOrNull()
+                        ?: "餐饮"
+                }
+
+                val updated = activeBill.copy(type = targetType, category = nextCategory)
+                activeBill = updated
+                if (updated.id > 0L) {
+                    SnapLedgerApp.appScope.launch {
+                        SnapLedgerApp.db.updateBill(updated)
+                    }
+                }
+                renderBillState()
+                scheduleDismiss(dialog, card, progressFill, 3_600L)
+            }
+
+            expenseTab.setOnClickListener { switchType(BillType.EXPENSE) }
+            incomeTab.setOnClickListener { switchType(BillType.INCOME) }
+
+            renderBillState()
+
+            body.addView(
+                toggleRow,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) }
+            )
             body.addView(row1)
             body.addView(
                 row2,
@@ -428,64 +437,69 @@ class BillFloatingBanner(private val service: AccessibilityService) {
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(10) }
             )
-            body.addView(categorySection)
 
             card.addView(body)
             card.addView(
                 progressTrack,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(2.5f)
+                    dp(3f)
                 )
             )
 
-            outerHost.addView(
-                card,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT
-                )
-            )
+            dialog.setContentView(card)
 
-            val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            val screenWidth = service.resources.displayMetrics.widthPixels
+            val cardWidth = (screenWidth - dp(28)).coerceAtLeast(dp(260))
+
+            dialog.window?.let { w ->
+                w.decorView.setPadding(0, 0, 0, 0)
+                w.setBackgroundDrawable(frostedWindowBg)
+                w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                w.addFlags(
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                )
+                w.setElevation(dp(14).toFloat())
+                w.setWindowAnimations(0)
+                if (canCrossWindowBlur) {
+                    w.setBackgroundBlurRadius(dp(36))
                 }
+                val lp = w.attributes
+                lp.type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+                lp.width = cardWidth
+                lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+                lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                lp.y = getStatusBarHeight(service) + dp(8)
+                lp.format = PixelFormat.TRANSLUCENT
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+                w.attributes = lp
             }
 
-            card.alpha = 0f
-            card.translationY = -dp(26).toFloat()
-            card.scaleX = 0.96f
-            card.scaleY = 0.96f
-            wm.addView(outerHost, lp)
-            currentContainer = outerHost
+            card.alpha = 0.25f
+            card.translationY = -dp(12).toFloat()
+            dialog.show()
+            currentDialog = dialog
+            currentCard = card
 
             card.animate()
                 .alpha(1f)
                 .translationY(0f)
-                .scaleX(1f)
-                .scaleY(1f)
-                .setDuration(240L)
+                .setDuration(180L)
                 .setInterpolator(DecelerateInterpolator(1.6f))
                 .start()
 
-            scheduleDismiss(outerHost, progressFill, 3_600L)
+            scheduleDismiss(dialog, card, progressFill, 4_000L)
             true
         }.getOrDefault(false)
     }
 
-    private fun scheduleDismiss(target: View, progressFill: View, delayMs: Long) {
+    private fun scheduleDismiss(dialog: Dialog, card: View, progressFill: View, delayMs: Long) {
         cancelTimers()
         progressFill.scaleX = 1f
         val animator = ValueAnimator.ofFloat(1f, 0f).apply {
@@ -499,8 +513,8 @@ class BillFloatingBanner(private val service: AccessibilityService) {
         progressAnimator = animator
 
         val runnable = Runnable {
-            if (currentContainer === target) {
-                animateOutAndRemove(target)
+            if (currentDialog === dialog) {
+                animateOutAndDismiss(dialog, card)
             }
         }
         autoDismissRunnable = runnable
@@ -514,42 +528,35 @@ class BillFloatingBanner(private val service: AccessibilityService) {
         progressAnimator = null
     }
 
-    private fun animateOutAndRemove(target: View) {
+    private fun animateOutAndDismiss(dialog: Dialog, card: View) {
         cancelTimers()
-        val inner = (target as? FrameLayout)?.getChildAt(0)
-        if (inner != null && target.isAttachedToWindow) {
-            inner.animate()
+        if (card.isAttachedToWindow) {
+            card.animate()
                 .alpha(0f)
-                .translationY(-dp(24).toFloat())
-                .scaleX(0.97f)
-                .scaleY(0.97f)
-                .setDuration(180L)
+                .translationY(-dp(18).toFloat())
+                .setDuration(170L)
                 .withEndAction {
-                    if (currentContainer === target) {
-                        removeCurrentView()
+                    if (currentDialog === dialog) {
+                        removeCurrentDialog()
                     } else {
-                        runCatching {
-                            service.getSystemService(WindowManager::class.java)?.removeViewImmediate(target)
-                        }
+                        runCatching { dialog.dismiss() }
                     }
                 }
                 .start()
-        } else if (currentContainer === target) {
-            removeCurrentView()
+        } else if (currentDialog === dialog) {
+            removeCurrentDialog()
         }
     }
 
-    private fun removeCurrentView() {
-        val view = currentContainer ?: return
-        currentContainer = null
-        runCatching {
-            service.getSystemService(WindowManager::class.java)?.removeViewImmediate(view)
-        }
+    private fun removeCurrentDialog() {
+        val dlg = currentDialog ?: return
+        currentDialog = null
+        currentCard = null
+        runCatching { dlg.dismiss() }
     }
 
-    private fun buildSubtitle(prefix: String, category: String, payMethod: String): String =
+    private fun buildSubtitle(category: String, payMethod: String): String =
         listOfNotNull(
-            prefix,
             category.takeIf { it.isNotBlank() },
             payMethod.takeIf { it.isNotBlank() }
         ).joinToString(" · ")
@@ -580,164 +587,72 @@ class BillFloatingBanner(private val service: AccessibilityService) {
     }
 
     /**
-     * Crisp 24x24 vector-style glyphs rendered directly via Canvas so the floating overlay
-     * stays lightweight with zero extra bitmap or Compose overhead.
+     * Renders a Compose ImageVector directly onto an Android Canvas, mapping
+     * Solar Bold Duotone primary & secondary layers to distinct high-contrast colors
+     * and preserving EvenOdd fill rules.
      */
-    private class CategoryGlyphDrawable(
-        private val category: String,
-        color: Int
+    private class ComposeVectorDrawable(
+        private val vector: ImageVector,
+        private val primaryArgb: Int,
+        private val secondaryArgb: Int
     ) : Drawable() {
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = color
-            style = Paint.Style.STROKE
-            strokeWidth = 1.9f
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
+        private data class DrawLayer(val path: Path, val isSecondary: Boolean)
+
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = color
             style = Paint.Style.FILL
+        }
+        private var overallAlpha: Int = 255
+
+        private val layers: List<DrawLayer> = buildList {
+            collectPaths(vector.root, this)
+        }
+
+        private fun collectPaths(group: VectorGroup, out: MutableList<DrawLayer>) {
+            for (i in 0 until group.size) {
+                when (val node = group[i]) {
+                    is VectorPath -> {
+                        val composePath = node.pathData.toPath()
+                        val androidPath = Path(composePath.asAndroidPath()).apply {
+                            fillType = if (node.pathFillType == PathFillType.EvenOdd) {
+                                Path.FillType.EVEN_ODD
+                            } else {
+                                Path.FillType.WINDING
+                            }
+                        }
+                        out.add(DrawLayer(androidPath, isSecondary = node.fillAlpha < 0.9f))
+                    }
+                    is VectorGroup -> collectPaths(node, out)
+                }
+            }
         }
 
         override fun draw(canvas: Canvas) {
             val b = bounds
-            val size = minOf(b.width(), b.height()).toFloat()
-            if (size <= 0f) return
-            val scale = size / 24f
-            canvas.save()
-            canvas.translate(b.left + (b.width() - size) / 2f, b.top + (b.height() - size) / 2f)
-            canvas.scale(scale, scale)
+            val vw = vector.viewportWidth.takeIf { it > 0f } ?: 24f
+            val vh = vector.viewportHeight.takeIf { it > 0f } ?: 24f
+            val scale = minOf(b.width() / vw, b.height() / vh)
+            if (scale <= 0f) return
+            val dx = b.left + (b.width() - vw * scale) / 2f
+            val dy = b.top + (b.height() - vh * scale) / 2f
 
-            when (category) {
-                "餐饮" -> drawDining(canvas)
-                "交通" -> drawTransit(canvas)
-                "住房" -> drawHome(canvas)
-                "购物" -> drawShopping(canvas)
-                "娱乐" -> drawEntertainment(canvas)
-                "通讯" -> drawPhone(canvas)
-                "医疗" -> drawMedical(canvas)
-                "教育" -> drawEducation(canvas)
-                "投资" -> drawTrend(canvas)
-                "工资", "奖金", "副业", "其它收入" -> drawIncome(canvas)
-                else -> drawReceipt(canvas)
+            canvas.save()
+            canvas.translate(dx, dy)
+            canvas.scale(scale, scale)
+            for (layer in layers) {
+                val baseColor = if (layer.isSecondary) secondaryArgb else primaryArgb
+                val layerFactor = if (layer.isSecondary) 0.80f else 1.0f
+                val a = (Color.alpha(baseColor) * layerFactor * (overallAlpha / 255f)).roundToInt().coerceIn(0, 255)
+                fillPaint.color = (baseColor and 0x00FFFFFF) or (a shl 24)
+                canvas.drawPath(layer.path, fillPaint)
             }
             canvas.restore()
         }
 
-        private fun drawDining(c: Canvas) {
-            // Fork (left)
-            c.drawLine(7f, 4f, 7f, 10f, strokePaint)
-            c.drawLine(9.2f, 4f, 9.2f, 10f, strokePaint)
-            c.drawLine(11.4f, 4f, 11.4f, 10f, strokePaint)
-            c.drawArc(RectF(7f, 8.2f, 11.4f, 12.6f), 0f, 180f, false, strokePaint)
-            c.drawLine(9.2f, 12.6f, 9.2f, 20f, strokePaint)
-            // Knife / Spoon (right)
-            val knife = Path().apply {
-                moveTo(16.6f, 20f)
-                lineTo(16.6f, 4f)
-                cubicTo(14.5f, 4.6f, 14.3f, 8.5f, 14.3f, 11.5f)
-                lineTo(16.6f, 11.5f)
-            }
-            c.drawPath(knife, strokePaint)
-        }
-
-        private fun drawTransit(c: Canvas) {
-            c.drawRoundRect(RectF(4.5f, 6f, 19.5f, 16.5f), 2.5f, 2.5f, strokePaint)
-            c.drawLine(4.5f, 11.5f, 19.5f, 11.5f, strokePaint)
-            c.drawCircle(8f, 14f, 1f, fillPaint)
-            c.drawCircle(16f, 14f, 1f, fillPaint)
-            c.drawLine(7f, 16.5f, 6f, 19.5f, strokePaint)
-            c.drawLine(17f, 16.5f, 18f, 19.5f, strokePaint)
-        }
-
-        private fun drawHome(c: Canvas) {
-            val roof = Path().apply {
-                moveTo(3.5f, 11f)
-                lineTo(12f, 4f)
-                lineTo(20.5f, 11f)
-            }
-            c.drawPath(roof, strokePaint)
-            c.drawRoundRect(RectF(6f, 10.5f, 18f, 20f), 1.5f, 1.5f, strokePaint)
-            c.drawRect(RectF(10.2f, 14.5f, 13.8f, 20f), strokePaint)
-        }
-
-        private fun drawShopping(c: Canvas) {
-            c.drawRoundRect(RectF(5f, 8f, 19f, 20f), 2f, 2f, strokePaint)
-            c.drawArc(RectF(8.5f, 4.2f, 15.5f, 11.2f), 180f, 180f, false, strokePaint)
-        }
-
-        private fun drawEntertainment(c: Canvas) {
-            c.drawRoundRect(RectF(3.5f, 8f, 20.5f, 17f), 4f, 4f, strokePaint)
-            c.drawLine(8f, 11f, 8f, 14f, strokePaint)
-            c.drawLine(6.5f, 12.5f, 9.5f, 12.5f, strokePaint)
-            c.drawCircle(15.2f, 11.7f, 0.9f, fillPaint)
-            c.drawCircle(17.1f, 13.5f, 0.9f, fillPaint)
-        }
-
-        private fun drawPhone(c: Canvas) {
-            c.drawRoundRect(RectF(7f, 3.5f, 17f, 20.5f), 2.2f, 2.2f, strokePaint)
-            c.drawLine(10.8f, 17.6f, 13.2f, 17.6f, strokePaint)
-        }
-
-        private fun drawMedical(c: Canvas) {
-            c.drawRoundRect(RectF(4.5f, 4.5f, 19.5f, 19.5f), 4f, 4f, strokePaint)
-            c.drawLine(12f, 8.2f, 12f, 15.8f, strokePaint)
-            c.drawLine(8.2f, 12f, 15.8f, 12f, strokePaint)
-        }
-
-        private fun drawEducation(c: Canvas) {
-            val cap = Path().apply {
-                moveTo(2.5f, 9.5f)
-                lineTo(12f, 5f)
-                lineTo(21.5f, 9.5f)
-                lineTo(12f, 14f)
-                close()
-            }
-            c.drawPath(cap, strokePaint)
-            val body = Path().apply {
-                moveTo(6.5f, 11.8f)
-                lineTo(6.5f, 16.5f)
-                cubicTo(6.5f, 18.2f, 17.5f, 18.2f, 17.5f, 16.5f)
-                lineTo(17.5f, 11.8f)
-            }
-            c.drawPath(body, strokePaint)
-        }
-
-        private fun drawTrend(c: Canvas) {
-            val line = Path().apply {
-                moveTo(4f, 16.5f)
-                lineTo(9.5f, 11f)
-                lineTo(13.5f, 14.5f)
-                lineTo(20f, 7.5f)
-            }
-            c.drawPath(line, strokePaint)
-            c.drawLine(15.5f, 7.5f, 20f, 7.5f, strokePaint)
-            c.drawLine(20f, 7.5f, 20f, 12f, strokePaint)
-        }
-
-        private fun drawIncome(c: Canvas) {
-            c.drawCircle(12f, 12f, 8.2f, strokePaint)
-            c.drawLine(9f, 8.2f, 12f, 11.5f, strokePaint)
-            c.drawLine(15f, 8.2f, 12f, 11.5f, strokePaint)
-            c.drawLine(12f, 11.5f, 12f, 16.2f, strokePaint)
-            c.drawLine(9.2f, 12.2f, 14.8f, 12.2f, strokePaint)
-            c.drawLine(9.2f, 14.6f, 14.8f, 14.6f, strokePaint)
-        }
-
-        private fun drawReceipt(c: Canvas) {
-            c.drawRoundRect(RectF(6f, 4f, 18f, 20f), 2f, 2f, strokePaint)
-            c.drawLine(9f, 8.5f, 15f, 8.5f, strokePaint)
-            c.drawLine(9f, 12f, 15f, 12f, strokePaint)
-            c.drawLine(9f, 15.5f, 13f, 15.5f, strokePaint)
-        }
-
         override fun setAlpha(alpha: Int) {
-            strokePaint.alpha = alpha
-            fillPaint.alpha = alpha
+            overallAlpha = alpha.coerceIn(0, 255)
         }
 
         override fun setColorFilter(colorFilter: ColorFilter?) {
-            strokePaint.colorFilter = colorFilter
             fillPaint.colorFilter = colorFilter
         }
 
@@ -746,21 +661,8 @@ class BillFloatingBanner(private val service: AccessibilityService) {
     }
 
     companion object {
-        fun categoryColorArgb(category: String): Int = when (category) {
-            "餐饮" -> Color.parseColor("#EF4444")
-            "交通" -> Color.parseColor("#3B82F6")
-            "住房" -> Color.parseColor("#F59E0B")
-            "购物" -> Color.parseColor("#10B981")
-            "娱乐" -> Color.parseColor("#8B5CF6")
-            "通讯" -> Color.parseColor("#06B6D4")
-            "医疗" -> Color.parseColor("#F43F5E")
-            "教育" -> Color.parseColor("#6366F1")
-            "投资" -> Color.parseColor("#16A34A")
-            "工资", "其它收入" -> Color.parseColor("#10B981")
-            "奖金" -> Color.parseColor("#F59E0B")
-            "副业" -> Color.parseColor("#06B6D4")
-            else -> Color.parseColor("#4F7CFF")
-        }
+        fun categoryColorArgb(category: String): Int =
+            categoryAccentColor(category).toArgb()
 
         fun withAlpha(argb: Int, alpha: Float): Int {
             val a = (alpha.coerceIn(0f, 1f) * 255f).roundToInt()

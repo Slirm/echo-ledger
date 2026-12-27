@@ -1,5 +1,6 @@
 package com.example.snapledger
 
+import com.example.snapledger.collector.BillNotificationService
 import com.example.snapledger.data.AppSettings
 import com.example.snapledger.data.BackupCodec
 import com.example.snapledger.data.Bill
@@ -10,6 +11,7 @@ import com.example.snapledger.data.DEFAULT_CATEGORIES
 import com.example.snapledger.data.INCOME_CATEGORIES
 import com.example.snapledger.data.MerchantRule
 import com.example.snapledger.data.OpenAiBillClient
+import com.example.snapledger.data.isFallbackCategory
 import com.example.snapledger.data.matchMerchantRule
 import com.example.snapledger.data.normalizeCategoryList
 import com.example.snapledger.data.RecurringBill
@@ -21,14 +23,15 @@ import com.example.snapledger.data.parseStringList
 import com.example.snapledger.data.serializeRecurringBills
 import com.example.snapledger.data.serializeStringList
 import com.example.snapledger.domain.BillDeduplicator
+import com.example.snapledger.domain.BillListRow
+import com.example.snapledger.domain.BillPipeline
 import com.example.snapledger.domain.LiveScreenBillParser
 import com.example.snapledger.domain.LocalRegexParser
 import com.example.snapledger.domain.RecurringBillRunner
-import com.example.snapledger.ui.BillListRow
-import com.example.snapledger.ui.buildBillTimelineRows
+import com.example.snapledger.domain.buildBillTimelineRows
+import com.example.snapledger.domain.computeHomeMonthRange
+import com.example.snapledger.domain.computePeriodExpenseSummary
 import com.example.snapledger.ui.computeDonutVisualSweeps
-import com.example.snapledger.ui.computeHomeMonthRange
-import com.example.snapledger.ui.computePeriodExpenseSummary
 import com.example.snapledger.ui.computeSafeSliceGeometry
 import com.example.snapledger.ui.filterBillsForSearch
 import com.example.snapledger.ui.shouldAppendSummaryToNote
@@ -55,7 +58,7 @@ class LedgerCoreTest {
         assertEquals(BillType.EXPENSE, bill!!.type)
         assertEquals(1990L, bill.amountCent)
         assertEquals("瑞幸咖啡", bill.merchant)
-        assertEquals("餐饮", bill.category)
+        assertEquals("饮料", bill.category)
         assertEquals("微信支付", bill.payMethod)
 
         val chat = LocalRegexParser.parseNotification(
@@ -118,7 +121,7 @@ class LedgerCoreTest {
         assertNotNull(parsedWechat)
         assertEquals(1990L, parsedWechat!!.amountCent)
         assertEquals("瑞幸咖啡", parsedWechat.merchant)
-        assertEquals("餐饮", parsedWechat.category)
+        assertEquals("饮料", parsedWechat.category)
         assertEquals("微信支付", parsedWechat.payMethod)
 
         // Real Alipay bill detail screenshot format (交易成功 + 付款方式)
@@ -851,7 +854,7 @@ class LedgerCoreTest {
         assertNotNull(alipayBill)
         assertEquals(1800L, alipayBill!!.amountCent)
         assertEquals("瑞幸咖啡(萝岗店)", alipayBill.merchant)
-        assertEquals("餐饮", alipayBill.category)
+        assertEquals("饮料", alipayBill.category)
         assertEquals("支付宝", alipayBill.payMethod)
 
         // 3. WeChat Chat screen (Image 1) must NEVER trigger false auto-billing
@@ -1891,5 +1894,175 @@ class LedgerCoreTest {
         val (restoredBills, _) = BackupCodec.parseJson(exportedJson)
         assertEquals("抖音", LocalRegexParser.detectOrderPlatform(restoredBills[0]))
         assertNull(LocalRegexParser.detectOrderPlatform(restoredBills[1]))
+    }
+
+    @Test
+    fun auditFixesCoverModernSelfBannerFallbackCategoryAndBankWhitelist() {
+        // 1. Modern frosted banner OCR lines are stripped cleanly without poisoning non-bill screenshots
+        val screenshotWithModernBanner = """
+            支出 收入
+            luckin coffee -¥9.90
+            饮料 · 微信支付 撤销
+            今天天气真好
+        """.trimIndent()
+        val stripped = LocalRegexParser.stripSelfBannerLines(screenshotWithModernBanner)
+        assertFalse(stripped.contains("9.90"))
+        assertFalse(stripped.contains("luckin"))
+        assertFalse(LocalRegexParser.looksLikeBillText(screenshotWithModernBanner, fromScreenshot = true))
+
+        // 2. Both "其他" and "其它" are treated uniformly as fallback categories during merge
+        assertTrue(isFallbackCategory("其他"))
+        assertTrue(isFallbackCategory("其它"))
+        assertFalse(isFallbackCategory("饮料"))
+        val existingGeneric = Bill(
+            id = 1L,
+            type = BillType.EXPENSE,
+            amountCent = 990L,
+            merchant = "微信支付",
+            category = "其它",
+            payMethod = "微信支付",
+            source = BillSource.NOTIFICATION,
+            occurredAt = 1_798_000_000_000L
+        )
+        val detailCoffee = Bill(
+            type = BillType.EXPENSE,
+            amountCent = 990L,
+            merchant = "luckin coffee",
+            category = "饮料",
+            payMethod = "微信支付",
+            source = BillSource.ACCESSIBILITY,
+            occurredAt = 1_798_000_005_000L
+        )
+        val merged = BillDeduplicator.mergeIfDuplicate(detailCoffee, listOf(existingGeneric))
+        assertNotNull(merged)
+        assertEquals("饮料", merged!!.category)
+
+        // 3. Notification package filter uses explicit allowlist rather than naive "bank" substring
+        assertTrue(BillNotificationService.isMonitoredPackage("cmb.pb"))
+        assertTrue(BillNotificationService.isMonitoredPackage("com.tencent.mm"))
+        assertFalse(BillNotificationService.isMonitoredPackage("com.example.powerbank.rental"))
+
+        // 4. Monthly summary keeps full-month slots (31) and yearly summary averages across active months only
+        val zone = java.time.ZoneId.of("Asia/Shanghai")
+        val dec10 = java.time.LocalDate.of(2026, 12, 10).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val sampleBills = listOf(
+            Bill(id = 1L, type = BillType.EXPENSE, amountCent = 280_000L, merchant = "房租", category = "住房", occurredAt = dec10)
+        )
+        val decSummary = computePeriodExpenseSummary(
+            periodBills = sampleBills,
+            periodMode = 0,
+            zone = zone,
+            selectedMonth = java.time.YearMonth.of(2026, 12),
+            today = java.time.LocalDate.of(2026, 12, 27)
+        )
+        assertEquals(31, decSummary.trendTotalSlots)
+        assertEquals(27, decSummary.trendBuckets.size)
+
+        val yearSummary = computePeriodExpenseSummary(
+            periodBills = sampleBills,
+            periodMode = 1,
+            zone = zone,
+            selectedMonth = java.time.YearMonth.of(2026, 12),
+            today = java.time.LocalDate.of(2026, 12, 27)
+        )
+        assertEquals(280_000L, yearSummary.trendAvgRefCent)
+    }
+
+    @Test
+    fun meituanPlatformFirstRuleSurvivesHeroOcrTypoAndDeduplicatesInstantCapture() {
+        // 1. User's exact Alipay Meituan screenshot where orange icon caused ML Kit OCR to read "美团" as "美姜团"
+        val garbledMeituanOcr = """
+            22:02
+            < 账单详情 全部账单
+            美姜团
+            -22.80
+            交易成功
+            支付时间 2026-12-27 17:07:23
+            付款方式 花呗 >
+            商品说明 鸡柳大人(锐丰广场店)-美团 App-26122711100300001302897521793307
+            支付奖励 立即领取3积分
+            收款方全称 北京三快在线科技有限公司
+            更多
+            账单管理 已解锁"炸鸡汉堡"贴纸，去兑换好礼 >
+            账单分类 餐饮美食 >
+        """.trimIndent()
+        assertTrue(LocalRegexParser.looksLikeBillText(garbledMeituanOcr, fromScreenshot = true))
+        val parsedOcr = LocalRegexParser.parseFallbackDraft(
+            text = garbledMeituanOcr,
+            source = BillSource.SCREENSHOT,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = 1_798_380_365_000L,
+            ruleLookup = { null }
+        )!!
+        assertEquals("鸡柳大人", parsedOcr.merchant)
+        assertEquals("", parsedOcr.summary)
+        assertEquals(2280L, parsedOcr.amountCent)
+        assertEquals("餐饮", parsedOcr.category)
+        assertEquals("支付宝", parsedOcr.payMethod)
+        assertEquals("美团", parsedOcr.platformTag)
+        assertEquals("美团", LocalRegexParser.detectOrderPlatform(parsedOcr))
+        assertFalse(shouldAppendSummaryToNote(parsedOcr.merchant, parsedOcr.summary))
+
+        // 2. OCR dash/space variants & truncated platform suffix all extract clean front store name
+        assertEquals(
+            "鸡柳大人",
+            LocalRegexParser.extractStoreNameFromProductSummary(
+                "鸡柳大人(锐丰广场店) 美团 App-26122711100300001302897521793307",
+                "美团"
+            )
+        )
+        assertEquals(
+            "喜茶",
+            LocalRegexParser.extractStoreNameFromProductSummary(
+                "喜茶（万达广场店） — 美团App-26122711100300001302897521793307",
+                "美团"
+            )
+        )
+        assertEquals(
+            "鸡柳大人",
+            LocalRegexParser.extractStoreNameFromProductSummary("鸡柳大人（锐丰广场店）-美团Ap", "美团")
+        )
+
+        // 3. Even when 商品说明 has only order code (no store name), garbled hero "美姜团" heals to "美团"
+        val garbledNoStoreOcr = """
+            < 账单详情 全部账单
+            美姜团
+            -22.80
+            交易成功
+            支付时间 2026-12-27 17:07:23
+            付款方式 花呗
+            商品说明 美团订单-26122711100300001302897521793307
+            收款方全称 北京三快在线科技有限公司
+        """.trimIndent()
+        val parsedNoStore = LocalRegexParser.parseFallbackDraft(
+            text = garbledNoStoreOcr,
+            source = BillSource.SCREENSHOT,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = 1_798_380_365_000L,
+            ruleLookup = { null }
+        )!!
+        assertEquals("美团", parsedNoStore.merchant)
+        assertEquals("", parsedNoStore.summary)
+        assertEquals("美团", LocalRegexParser.detectOrderPlatform(parsedNoStore))
+
+        // 4. Clean instant node capture is never overwritten by delayed OCR with leading icon noise ("口鸡柳大人")
+        val instantClean = parsedOcr.copy(id = 901L, isDraft = false)
+        val delayedNoisyOcr = parsedOcr.copy(merchant = "口鸡柳大人", isDraft = false)
+        val merged = BillDeduplicator.mergeIfDuplicate(delayedNoisyOcr, listOf(instantClean))
+        assertNotNull(merged)
+        assertEquals(901L, merged!!.id)
+        assertEquals("鸡柳大人", merged.merchant)
+        assertEquals("美团", merged.platformTag)
+
+        // 5. Instant screenshot handshake skips matching delayed MediaStore flush but never skips an unhandled new shot
+        val shotA = 1_798_380_362_337L
+        BillPipeline.markInstantScreenshotStarted(shotA)
+        assertFalse(BillPipeline.wasInstantScreenshotAlreadyHandled(shotA / 1000L))
+        BillPipeline.markInstantScreenshotSucceeded(shotA)
+        assertTrue(BillPipeline.wasInstantScreenshotAlreadyHandled(shotA / 1000L))
+        // Next screenshot starts without succeeding yet -> must NOT skip MediaStore fallback
+        val shotB = shotA + 1_800L
+        BillPipeline.markInstantScreenshotStarted(shotB)
+        assertFalse(BillPipeline.wasInstantScreenshotAlreadyHandled(shotB / 1000L))
     }
 }

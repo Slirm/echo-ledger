@@ -122,6 +122,7 @@ fun RecordBillScreen(
         mutableLongStateOf(initial?.occurredAt ?: System.currentTimeMillis())
     }
     var showDatePicker by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     // Intercept system back gesture to return to previous screen instead of exiting app
@@ -363,62 +364,20 @@ fun RecordBillScreen(
                         }
                     }
 
-                    // Dynamic category 5-column icon grid with soft translucent colored ring on selection
+                    // Dynamic category 5-column icon grid
                     GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 14.dp),
-                            verticalArrangement = Arrangement.spacedBy(14.dp)
-                        ) {
-                            val baseCats = if (type == BillType.INCOME) incomeCategories.ifEmpty { INCOME_CATEGORIES }
-                            else expenseCategories.ifEmpty { DEFAULT_CATEGORIES }
-                            val displayCats = if (category.isNotBlank() && category !in baseCats) baseCats + category else baseCats
-                            val rows = displayCats.chunked(5)
-                            for (rowCats in rows) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceEvenly
-                                ) {
-                                    for (cat in rowCats) {
-                                        val selected = category == cat
-                                        val accent = categoryAccentColor(cat)
-                                        Column(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .clickable { category = cat }
-                                                .padding(vertical = 4.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(5.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(46.dp)
-                                                    .clip(CircleShape)
-                                                    .then(
-                                                        if (selected) {
-                                                            Modifier
-                                                                .background(accent.copy(alpha = 0.08f))
-                                                                .border(2.dp, accent.copy(alpha = 0.34f), CircleShape)
-                                                        } else Modifier
-                                                    ),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                CategoryIconBadge(category = cat, size = 38.dp)
-                                            }
-                                            Text(
-                                                text = cat,
-                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (selected) accent else EmeraldTokens.TextSecondary
-                                            )
-                                        }
-                                    }
-                                    repeat(5 - rowCats.size) {
-                                        Spacer(Modifier.weight(1f))
-                                    }
-                                }
-                            }
-                        }
+                        val baseCats = if (type == BillType.INCOME) incomeCategories.ifEmpty { INCOME_CATEGORIES }
+                        else expenseCategories.ifEmpty { DEFAULT_CATEGORIES }
+                        val displayCats = if (category.isNotBlank() && category !in baseCats) baseCats + category else baseCats
+                        CategorySelectorGrid(
+                            categories = displayCats,
+                            selectedCategory = category,
+                            onSelect = { category = it },
+                            badgeSize = 38.dp,
+                            ringSize = 46.dp,
+                            rowSpacing = 14.dp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 14.dp)
+                        )
                     }
 
                     // Single-select platform tag card (tap again or tap "清除" to clear)
@@ -519,7 +478,7 @@ fun RecordBillScreen(
                                 .height(46.dp)
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(EmeraldTokens.DangerCoral.copy(alpha = 0.12f))
-                                .clickable { onDelete(initial.id) },
+                                .clickable { showDeleteConfirm = true },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -549,6 +508,22 @@ fun RecordBillScreen(
                     }
                 }
             }
+        }
+
+        if (showDeleteConfirm && initial != null && onDelete != null) {
+            val label = noteText.trim().ifEmpty { category }
+            val amountLabel = amountText.trim().takeIf { it.isNotEmpty() }?.let { " ¥$it" }.orEmpty()
+            SnapConfirmDialog(
+                title = "确认删除账单",
+                message = "确定要删除「$label」$amountLabel 吗？删除后无法恢复。",
+                confirmText = "删除",
+                destructive = true,
+                onDismiss = { showDeleteConfirm = false },
+                onConfirm = {
+                    showDeleteConfirm = false
+                    onDelete(initial.id)
+                }
+            )
         }
 
         // Custom floating bottom wheel Date/Time Picker sheet

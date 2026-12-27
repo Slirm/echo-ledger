@@ -8,6 +8,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +31,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,8 +43,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Fill
@@ -52,114 +56,28 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlin.math.PI
-import kotlin.math.asin
-import kotlin.math.atan2
-import kotlin.math.hypot
 import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillType
+import com.example.snapledger.data.FALLBACK_CATEGORY
 import com.example.snapledger.data.formatCent
+import com.example.snapledger.domain.BarBucket
+import com.example.snapledger.domain.CategoryStat
 import com.example.snapledger.domain.LocalRegexParser
+import com.example.snapledger.domain.computePeriodExpenseSummary
+import com.example.snapledger.domain.formatStatsPeriodPrefix
 import java.time.Instant
+import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.asin
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 private val STATS_BILL_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
-
-internal data class CategoryStat(
-    val category: String,
-    val totalCent: Long,
-    val count: Int,
-    val ratio: Float
-)
-
-internal data class BarBucket(
-    val label: String,
-    val amountCent: Long
-)
-
-internal data class PeriodExpenseSummary(
-    val totalExpenseCent: Long,
-    val totalIncomeCent: Long,
-    val expenseCount: Int,
-    val largestCent: Long,
-    val avgPerActiveDayCent: Long,
-    val stats: List<CategoryStat>,
-    val trendBuckets: List<BarBucket>
-)
-
-internal fun computePeriodExpenseSummary(
-    periodBills: List<Bill>,
-    periodMode: Int,
-    zone: ZoneId
-): PeriodExpenseSummary {
-    val expenses = periodBills.filter { it.type == BillType.EXPENSE }
-    val refunds = periodBills.filter { it.type == BillType.REFUND }
-    val expAndRef = periodBills.filter { it.type == BillType.EXPENSE || it.type == BillType.REFUND }
-
-    val totalExpenseCent = (expenses.sumOf { it.amountCent } - refunds.sumOf { it.amountCent }).coerceAtLeast(0L)
-    val totalIncomeCent = periodBills.filter { it.type == BillType.INCOME }.sumOf { it.amountCent }
-    val largestCent = if (totalExpenseCent == 0L) 0L else expenses.maxOfOrNull { it.amountCent } ?: 0L
-    val activeDays = expenses
-        .map { Instant.ofEpochMilli(it.occurredAt).atZone(zone).toLocalDate() }
-        .distinct()
-        .size
-        .coerceAtLeast(1)
-    val avgPerActiveDayCent = if (totalExpenseCent == 0L) 0L else totalExpenseCent / activeDays
-
-    val rawStats = expAndRef.groupBy { it.category }
-        .mapNotNull { (cat, list) ->
-            val catExp = list.filter { it.type == BillType.EXPENSE }.sumOf { it.amountCent }
-            val catRef = list.filter { it.type == BillType.REFUND }.sumOf { it.amountCent }
-            val net = (catExp - catRef).coerceAtLeast(0L)
-            if (net <= 0L) null else Triple(cat, net, list.count { it.type == BillType.EXPENSE })
-        }
-        .sortedByDescending { it.second }
-    val sliceDenominator = rawStats.sumOf { it.second }
-    val stats = rawStats.map { (cat, net, count) ->
-        CategoryStat(
-            category = cat,
-            totalCent = net,
-            count = count,
-            ratio = if (sliceDenominator > 0L) net.toFloat() / sliceDenominator.toFloat() else 0f
-        )
-    }
-
-    val trendBuckets = if (periodMode == 1) {
-        val byMonth = expAndRef.groupBy { Instant.ofEpochMilli(it.occurredAt).atZone(zone).monthValue }
-        (1..12).map { m ->
-            val bucketBills = byMonth[m].orEmpty()
-            val net = (bucketBills.filter { it.type == BillType.EXPENSE }.sumOf { it.amountCent } -
-                bucketBills.filter { it.type == BillType.REFUND }.sumOf { it.amountCent }).coerceAtLeast(0L)
-            BarBucket("${m}月", net)
-        }
-    } else {
-        val byDay = expAndRef.groupBy { Instant.ofEpochMilli(it.occurredAt).atZone(zone).dayOfMonth }
-        val days = byDay.keys.sorted()
-        val window = if (days.isEmpty()) (1..7).toList() else {
-            val maxDay = days.last().coerceAtLeast(7)
-            ((maxDay - 6).coerceAtLeast(1)..maxDay).toList()
-        }
-        window.map { d ->
-            val bucketBills = byDay[d].orEmpty()
-            val net = (bucketBills.filter { it.type == BillType.EXPENSE }.sumOf { it.amountCent } -
-                bucketBills.filter { it.type == BillType.REFUND }.sumOf { it.amountCent }).coerceAtLeast(0L)
-            BarBucket("${d}日", net)
-        }
-    }
-
-    return PeriodExpenseSummary(
-        totalExpenseCent = totalExpenseCent,
-        totalIncomeCent = totalIncomeCent,
-        expenseCount = expenses.size,
-        largestCent = largestCent,
-        avgPerActiveDayCent = avgPerActiveDayCent,
-        stats = stats,
-        trendBuckets = trendBuckets
-    )
-}
 
 @Composable
 fun StatsScreen(
@@ -170,16 +88,37 @@ fun StatsScreen(
     contentPadding: PaddingValues
 ) {
     val zone = remember { ZoneId.systemDefault() }
+    val today = remember(zone) { LocalDate.now(zone) }
+    val nowMonth = remember(today) { YearMonth.from(today) }
+
     // 0 = 按月, 1 = 按年
     var periodMode by rememberSaveable { mutableIntStateOf(0) }
     var selectedCategory by remember { mutableStateOf<String?>(null) }
     var expandedCategory by remember { mutableStateOf<String?>(null) }
+    var showPeriodPicker by remember { mutableStateOf(false) }
 
-    val periodBills = remember(bills, selectedMonth, periodMode) {
+    // Clamp if external state somehow points past current month
+    val effectiveMonth = remember(selectedMonth, nowMonth) {
+        if (selectedMonth.isAfter(nowMonth)) nowMonth else selectedMonth
+    }
+    LaunchedEffect(selectedMonth, nowMonth) {
+        if (selectedMonth.isAfter(nowMonth)) {
+            onChangeMonth(nowMonth)
+        }
+    }
+
+    val monthsWithBills = remember(bills, zone) {
+        bills.mapTo(HashSet()) { YearMonth.from(Instant.ofEpochMilli(it.occurredAt).atZone(zone)) }
+    }
+    val yearsWithBills = remember(monthsWithBills) {
+        monthsWithBills.mapTo(HashSet()) { it.year }
+    }
+
+    val periodBills = remember(bills, effectiveMonth, periodMode, zone) {
         bills.filter {
             val zdt = Instant.ofEpochMilli(it.occurredAt).atZone(zone)
-            if (periodMode == 0) YearMonth.from(zdt) == selectedMonth
-            else zdt.year == selectedMonth.year
+            if (periodMode == 0) YearMonth.from(zdt) == effectiveMonth
+            else zdt.year == effectiveMonth.year
         }
     }
     val billsByCategory = remember(periodBills) {
@@ -188,8 +127,14 @@ fun StatsScreen(
             .sortedByDescending { it.occurredAt }
             .groupBy { it.category }
     }
-    val summary = remember(periodBills, periodMode, zone) {
-        computePeriodExpenseSummary(periodBills, periodMode, zone)
+    val summary = remember(periodBills, periodMode, zone, effectiveMonth, today) {
+        computePeriodExpenseSummary(
+            periodBills = periodBills,
+            periodMode = periodMode,
+            zone = zone,
+            selectedMonth = effectiveMonth,
+            today = today
+        )
     }
     val totalExpenseCent = summary.totalExpenseCent
     val totalIncomeCent = summary.totalIncomeCent
@@ -200,6 +145,33 @@ fun StatsScreen(
 
     val activeStat = remember(stats, selectedCategory) {
         stats.firstOrNull { it.category == selectedCategory }
+    }
+
+    val periodPrefix = remember(effectiveMonth, today.year, periodMode) {
+        formatStatsPeriodPrefix(effectiveMonth, today.year, periodMode)
+    }
+    val canGoNext = if (periodMode == 0) {
+        effectiveMonth.isBefore(nowMonth)
+    } else {
+        effectiveMonth.year < nowMonth.year
+    }
+
+    if (showPeriodPicker) {
+        StatsPeriodPickerDialog(
+            periodMode = periodMode,
+            selectedMonth = effectiveMonth,
+            nowMonth = nowMonth,
+            monthsWithBills = monthsWithBills,
+            yearsWithBills = yearsWithBills,
+            onDismiss = { showPeriodPicker = false },
+            onSelect = { target ->
+                val clamped = if (target.isAfter(nowMonth)) nowMonth else target
+                onChangeMonth(clamped)
+                selectedCategory = null
+                expandedCategory = null
+                showPeriodPicker = false
+            }
+        )
     }
 
     LazyColumn(
@@ -214,7 +186,7 @@ fun StatsScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Top clean period switcher: [月 | 年] + date selector
+        // Top clean period switcher: [按月 | 按年] + clickable date selector (no future dates)
         item(key = "stats_period_bar", contentType = "period_bar") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -228,15 +200,23 @@ fun StatsScreen(
                         .padding(3.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    PeriodToggleChip("按月", periodMode == 0) { periodMode = 0; selectedCategory = null; expandedCategory = null }
-                    PeriodToggleChip("按年", periodMode == 1) { periodMode = 1; selectedCategory = null; expandedCategory = null }
+                    PeriodToggleChip("按月", periodMode == 0) {
+                        periodMode = 0
+                        selectedCategory = null
+                        expandedCategory = null
+                    }
+                    PeriodToggleChip("按年", periodMode == 1) {
+                        periodMode = 1
+                        selectedCategory = null
+                        expandedCategory = null
+                    }
                 }
 
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
                         .background(EmeraldTokens.WhiteCard)
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
@@ -247,40 +227,51 @@ fun StatsScreen(
                         modifier = Modifier
                             .clip(CircleShape)
                             .clickable {
-                                onChangeMonth(
-                                    if (periodMode == 0) selectedMonth.minusMonths(1)
-                                    else selectedMonth.minusYears(1)
-                                )
+                                val prev = if (periodMode == 0) effectiveMonth.minusMonths(1)
+                                else effectiveMonth.minusYears(1)
+                                onChangeMonth(prev)
+                                selectedCategory = null
+                                expandedCategory = null
                             }
-                            .padding(horizontal = 8.dp)
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
                     )
                     Text(
-                        text = if (periodMode == 0) "${selectedMonth.year}年${selectedMonth.monthValue}月"
-                        else "${selectedMonth.year}年",
+                        text = if (periodMode == 0) "${effectiveMonth.year}年${effectiveMonth.monthValue}月"
+                        else "${effectiveMonth.year}年",
                         style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
                         fontWeight = FontWeight.SemiBold,
-                        color = EmeraldTokens.TextPrimary
+                        color = EmeraldTokens.TextPrimary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { showPeriodPicker = true }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                     Text(
                         text = "›",
-                        color = EmeraldTokens.TextSecondary,
+                        color = if (canGoNext) EmeraldTokens.TextSecondary else EmeraldTokens.TextMuted.copy(alpha = 0.35f),
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .clip(CircleShape)
-                            .clickable {
-                                onChangeMonth(
-                                    if (periodMode == 0) selectedMonth.plusMonths(1)
-                                    else selectedMonth.plusYears(1)
-                                )
-                            }
-                            .padding(horizontal = 8.dp)
+                            .then(
+                                if (canGoNext) {
+                                    Modifier.clickable {
+                                        val next = if (periodMode == 0) effectiveMonth.plusMonths(1)
+                                        else effectiveMonth.plusYears(1)
+                                        val clamped = if (next.isAfter(nowMonth)) nowMonth else next
+                                        onChangeMonth(clamped)
+                                        selectedCategory = null
+                                        expandedCategory = null
+                                    }
+                                } else Modifier
+                            )
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
                     )
                 }
             }
         }
 
-        // Overview + Segmented Donut Chart card (inspired by minimalist finance reference)
+        // Overview + Segmented Donut Chart card
         item(key = "stats_donut_card", contentType = "donut") {
             GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
                 Column(modifier = Modifier.padding(18.dp)) {
@@ -291,7 +282,7 @@ fun StatsScreen(
                     ) {
                         Column {
                             Text(
-                                text = if (periodMode == 0) "本月总支出" else "${selectedMonth.year}年总支出",
+                                text = "${periodPrefix}总支出",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = EmeraldTokens.TextSecondary
                             )
@@ -347,23 +338,27 @@ fun StatsScreen(
             }
         }
 
-        // Clean bar trend card
+        // Trend card: Monthly -> full-month daily area line chart; Yearly -> 12-month bar chart
         item(key = "stats_trend_card", contentType = "trend") {
             GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = if (periodMode == 0) "近期每日支出趋势" else "${selectedMonth.year}年月度支出趋势",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = EmeraldTokens.TextPrimary
-                    )
-                    Spacer(Modifier.height(14.dp))
-                    MinimalBarChart(
-                        buckets = trendBuckets,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(110.dp)
-                    )
+                    if (periodMode == 0) {
+                        DailyTrendLineSection(
+                            title = "${periodPrefix}每日支出趋势",
+                            monthLabel = "${effectiveMonth.monthValue}月",
+                            buckets = trendBuckets,
+                            totalDaysInMonth = summary.trendTotalSlots,
+                            avgRefCent = summary.trendAvgRefCent,
+                            periodKey = effectiveMonth
+                        )
+                    } else {
+                        YearlyTrendBarSection(
+                            title = "${effectiveMonth.year}年月度支出趋势",
+                            buckets = trendBuckets,
+                            avgRefCent = summary.trendAvgRefCent,
+                            yearKey = effectiveMonth.year
+                        )
+                    }
                 }
             }
         }
@@ -386,7 +381,7 @@ fun StatsScreen(
             ) { index, item ->
                 val isExpanded = expandedCategory == item.category
                 val isSelected = activeStat?.category == item.category || isExpanded
-                val barColor = if (index == 0) EmeraldTokens.CharcoalTop else categoryAccentColor(item.category)
+                val barColor = categoryAccentColor(item.category)
                 val categoryBills = billsByCategory[item.category].orEmpty()
 
                 GlassCard(
@@ -523,6 +518,652 @@ fun StatsScreen(
 }
 
 @Composable
+private fun StatsPeriodPickerDialog(
+    periodMode: Int,
+    selectedMonth: YearMonth,
+    nowMonth: YearMonth,
+    monthsWithBills: Set<YearMonth>,
+    yearsWithBills: Set<Int>,
+    onDismiss: () -> Unit,
+    onSelect: (YearMonth) -> Unit
+) {
+    var pickerYear by remember(selectedMonth) { mutableIntStateOf(selectedMonth.year.coerceAtMost(nowMonth.year)) }
+
+    if (periodMode == 0) {
+        val canIncrementYear = pickerYear < nowMonth.year
+        SnapDialog(
+            title = "选择月份",
+            onDismiss = onDismiss,
+            headerAction = {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFFF3F5F9))
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "‹",
+                        color = EmeraldTokens.TextSecondary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { pickerYear -= 1 }
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                    Text(
+                        text = "${pickerYear}年",
+                        style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.SemiBold,
+                        color = EmeraldTokens.TextPrimary,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    Text(
+                        text = "›",
+                        color = if (canIncrementYear) EmeraldTokens.TextSecondary else EmeraldTokens.TextMuted.copy(alpha = 0.35f),
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .then(
+                                if (canIncrementYear) Modifier.clickable { pickerYear += 1 }
+                                else Modifier
+                            )
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            },
+            content = {
+                for (rowIdx in 0 until 3) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (colIdx in 0 until 4) {
+                            val m = rowIdx * 4 + colIdx + 1
+                            val ym = YearMonth.of(pickerYear, m)
+                            val isFuture = ym.isAfter(nowMonth)
+                            val isSelected = ym == selectedMonth
+                            val hasData = ym in monthsWithBills
+
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(44.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(
+                                        when {
+                                            isSelected -> EmeraldTokens.CharcoalTop
+                                            isFuture -> Color(0xFFF8F9FB)
+                                            else -> Color(0xFFF3F5F9)
+                                        }
+                                    )
+                                    .then(
+                                        if (!isFuture) Modifier.clickable { onSelect(ym) }
+                                        else Modifier
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "${m}月",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = when {
+                                        isSelected -> Color.White
+                                        isFuture -> EmeraldTokens.TextMuted.copy(alpha = 0.45f)
+                                        else -> EmeraldTokens.TextPrimary
+                                    }
+                                )
+                                if (hasData && !isFuture) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(end = 6.dp, bottom = 5.dp)
+                                            .size(4.5.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (isSelected) Color.White.copy(alpha = 0.80f)
+                                                else Color(0xFF3B82F6)
+                                            )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (rowIdx < 2) Spacer(Modifier.height(8.dp))
+                }
+            },
+            actions = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (selectedMonth != nowMonth) {
+                        SnapDialogActionButton(
+                            text = "回到${nowMonth.monthValue}月",
+                            onClick = { onSelect(nowMonth) },
+                            modifier = Modifier.weight(1f),
+                            containerColor = EmeraldTokens.AccentBlue.copy(alpha = 0.12f),
+                            contentColor = EmeraldTokens.AccentBlue
+                        )
+                    }
+                    SnapDialogActionButton(
+                        text = "取消",
+                        onClick = onDismiss,
+                        modifier = Modifier.weight(1f),
+                        containerColor = EmeraldTokens.TagBg,
+                        contentColor = EmeraldTokens.TextSecondary
+                    )
+                }
+            }
+        )
+    } else {
+        val minYear = minOf(
+            yearsWithBills.minOrNull() ?: nowMonth.year,
+            nowMonth.year - 5
+        )
+        val candidateYears = (nowMonth.year downTo minYear).toList()
+
+        SnapDialog(
+            title = "选择年份",
+            onDismiss = onDismiss,
+            content = {
+                val rows = candidateYears.chunked(3)
+                rows.forEachIndexed { rIdx, rowYears ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rowYears.forEach { y ->
+                            val isSelected = y == selectedMonth.year
+                            val hasData = y in yearsWithBills
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(46.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(
+                                        if (isSelected) EmeraldTokens.CharcoalTop else Color(0xFFF3F5F9)
+                                    )
+                                    .clickable {
+                                        val targetMonth = if (y == nowMonth.year) {
+                                            selectedMonth.monthValue.coerceAtMost(nowMonth.monthValue)
+                                        } else {
+                                            selectedMonth.monthValue
+                                        }
+                                        onSelect(YearMonth.of(y, targetMonth))
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "${y}年",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) Color.White else EmeraldTokens.TextPrimary
+                                )
+                                if (hasData) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(end = 7.dp, bottom = 6.dp)
+                                            .size(4.5.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (isSelected) Color.White.copy(alpha = 0.80f)
+                                                else Color(0xFF3B82F6)
+                                            )
+                                    )
+                                }
+                            }
+                        }
+                        repeat(3 - rowYears.size) {
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                    if (rIdx < rows.lastIndex) Spacer(Modifier.height(8.dp))
+                }
+            },
+            actions = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (selectedMonth.year != nowMonth.year) {
+                        SnapDialogActionButton(
+                            text = "回到${nowMonth.year}年",
+                            onClick = { onSelect(nowMonth) },
+                            modifier = Modifier.weight(1f),
+                            containerColor = EmeraldTokens.AccentBlue.copy(alpha = 0.12f),
+                            contentColor = EmeraldTokens.AccentBlue
+                        )
+                    }
+                    SnapDialogActionButton(
+                        text = "取消",
+                        onClick = onDismiss,
+                        modifier = Modifier.weight(1f),
+                        containerColor = EmeraldTokens.TagBg,
+                        contentColor = EmeraldTokens.TextSecondary
+                    )
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DailyTrendLineSection(
+    title: String,
+    monthLabel: String,
+    buckets: List<BarBucket>,
+    totalDaysInMonth: Int,
+    avgRefCent: Long,
+    periodKey: YearMonth
+) {
+    val axisSlots = totalDaysInMonth.coerceAtLeast(buckets.size).coerceAtLeast(1)
+    val peakIndex = remember(buckets) {
+        val maxVal = buckets.maxOfOrNull { it.amountCent } ?: 0L
+        if (maxVal <= 0L) (buckets.size - 1).coerceAtLeast(0)
+        else buckets.indexOfLast { it.amountCent == maxVal }.coerceAtLeast(0)
+    }
+    var selectedIdx by remember(periodKey, buckets.size) { mutableIntStateOf(peakIndex) }
+    val safeIdx = selectedIdx.coerceIn(0, (buckets.size - 1).coerceAtLeast(0))
+    val activeBucket = buckets.getOrNull(safeIdx)
+
+    val maxVal = maxOf(
+        buckets.maxOfOrNull { it.amountCent } ?: 0L,
+        avgRefCent,
+        1L
+    )
+    // Automatically switch to gentle soft-log compression when a single-day outlier (e.g. rent)
+    // dwarfs daily spending, so normal days and the daily-average line stay clearly readable.
+    val useSoftLogScale = avgRefCent > 0L && maxVal > avgRefCent * 3.5
+    val logPivot = (avgRefCent * 0.55).coerceAtLeast(1_000.0)
+    val logMax = kotlin.math.ln(1.0 + maxVal.toDouble() / logPivot).coerceAtLeast(1e-6)
+
+    fun mapAmountToRatio(amountCent: Long): Float {
+        if (amountCent <= 0L) return 0f
+        return if (useSoftLogScale) {
+            (kotlin.math.ln(1.0 + amountCent.toDouble() / logPivot) / logMax).toFloat().coerceIn(0f, 1f)
+        } else {
+            (amountCent.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f)
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = EmeraldTokens.TextPrimary
+            )
+            if (activeBucket != null) {
+                TabularAmountText(
+                    text = "${monthLabel}${activeBucket.label} · ¥${formatCent(activeBucket.amountCent)}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                    color = if (activeBucket.amountCent > 0L) Color(0xFF2563EB) else EmeraldTokens.TextMuted,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        if (avgRefCent > 0L) {
+            Spacer(Modifier.height(4.dp))
+            DashedAvgLegend(label = "日均", amountCent = avgRefCent)
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        if (buckets.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(84.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("暂无支出趋势", style = MaterialTheme.typography.bodySmall, color = EmeraldTokens.TextMuted)
+            }
+            return
+        }
+
+        val lineBlue = Color(0xFF3B82F6)
+        val areaTop = Color(0x2E3B82F6)
+        val areaBottom = Color(0x003B82F6)
+        val dashColor = Color(0xFFCBD5E1)
+        val guideColor = Color(0xFFE2E8F0)
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(90.dp)
+                .pointerInput(buckets.size, axisSlots) {
+                    detectTapGestures { offset ->
+                        if (axisSlots > 1 && size.width > 0) {
+                            val padX = 10.dp.toPx()
+                            val usableW = (size.width - padX * 2f).coerceAtLeast(1f)
+                            val frac = ((offset.x - padX) / usableW).coerceIn(0f, 1f)
+                            selectedIdx = (frac * (axisSlots - 1)).roundToInt().coerceIn(0, buckets.size - 1)
+                        }
+                    }
+                }
+                .pointerInput(buckets.size, axisSlots) {
+                    detectHorizontalDragGestures { change, _ ->
+                        if (axisSlots > 1 && size.width > 0) {
+                            val padX = 10.dp.toPx()
+                            val usableW = (size.width - padX * 2f).coerceAtLeast(1f)
+                            val frac = ((change.position.x - padX) / usableW).coerceIn(0f, 1f)
+                            selectedIdx = (frac * (axisSlots - 1)).roundToInt().coerceIn(0, buckets.size - 1)
+                        }
+                    }
+                }
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val padX = 10.dp.toPx()
+                val padTop = 8.dp.toPx()
+                val padBottom = 6.dp.toPx()
+                val usableW = (size.width - padX * 2f).coerceAtLeast(1f)
+                val usableH = (size.height - padTop - padBottom).coerceAtLeast(1f)
+                val baselineY = padTop + usableH
+
+                // Bottom hairline spans the full month (1日 ~ 月底)
+                drawLine(
+                    color = Color(0xFFEDF1F7),
+                    start = Offset(padX, baselineY),
+                    end = Offset(padX + usableW, baselineY),
+                    strokeWidth = 1.dp.toPx()
+                )
+
+                // Daily average dashed reference line spans the full month
+                if (avgRefCent > 0L) {
+                    val avgY = baselineY - mapAmountToRatio(avgRefCent) * usableH
+                    drawLine(
+                        color = dashColor,
+                        start = Offset(padX, avgY),
+                        end = Offset(padX + usableW, avgY),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                    )
+                }
+
+                // Plot only up to buckets.size (stops at today for current month; future days stay blank)
+                val points = buckets.mapIndexed { idx, bucket ->
+                    val x = if (axisSlots == 1) padX + usableW / 2f
+                    else padX + (idx.toFloat() / (axisSlots - 1).toFloat()) * usableW
+                    val y = baselineY - mapAmountToRatio(bucket.amountCent) * usableH
+                    Offset(x, y)
+                }
+
+                // Vertical selection guide line
+                val selectedPt = points[safeIdx]
+                drawLine(
+                    color = guideColor,
+                    start = Offset(selectedPt.x, padTop),
+                    end = Offset(selectedPt.x, baselineY),
+                    strokeWidth = 1.dp.toPx()
+                )
+
+                if (points.size >= 2) {
+                    val linePath = Path().apply {
+                        moveTo(points.first().x, points.first().y)
+                        for (i in 1 until points.size) {
+                            lineTo(points[i].x, points[i].y)
+                        }
+                    }
+                    val fillPath = Path().apply {
+                        addPath(linePath)
+                        lineTo(points.last().x, baselineY)
+                        lineTo(points.first().x, baselineY)
+                        close()
+                    }
+                    drawPath(
+                        path = fillPath,
+                        brush = Brush.verticalGradient(
+                            colors = listOf(areaTop, areaBottom),
+                            startY = padTop,
+                            endY = baselineY
+                        )
+                    )
+                    drawPath(
+                        path = linePath,
+                        color = lineBlue,
+                        style = Stroke(
+                            width = 2.dp.toPx(),
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round
+                        )
+                    )
+                }
+
+                // Selected day dot with soft halo
+                drawCircle(
+                    color = Color(0x333B82F6),
+                    radius = 7.dp.toPx(),
+                    center = selectedPt
+                )
+                drawCircle(
+                    color = Color.White,
+                    radius = 4.5.dp.toPx(),
+                    center = selectedPt
+                )
+                drawCircle(
+                    color = lineBlue,
+                    radius = 3.dp.toPx(),
+                    center = selectedPt
+                )
+            }
+        }
+
+        // Full-month sparse X-axis ticks (always 1日 ... 月底, e.g. 1日 6日 11日 16日 21日 26日 31日)
+        val tickDays = remember(axisSlots) {
+            when {
+                axisSlots <= 1 -> listOf(1)
+                axisSlots <= 7 -> (1..axisSlots).toList()
+                else -> buildList {
+                    var d = 1
+                    while (d < axisSlots - 2) {
+                        add(d)
+                        d += 5
+                    }
+                    if (lastOrNull() != axisSlots) add(axisSlots)
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            tickDays.forEach { dayNum ->
+                val isSelectedTick = dayNum - 1 == safeIdx
+                val isFutureTick = dayNum > buckets.size
+                Text(
+                    text = "${dayNum}日",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontFeatureSettings = "tnum"),
+                    color = when {
+                        isSelectedTick -> EmeraldTokens.TextPrimary
+                        isFutureTick -> EmeraldTokens.TextMuted.copy(alpha = 0.55f)
+                        else -> EmeraldTokens.TextMuted
+                    },
+                    fontWeight = if (isSelectedTick) FontWeight.SemiBold else FontWeight.Normal
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun YearlyTrendBarSection(
+    title: String,
+    buckets: List<BarBucket>,
+    avgRefCent: Long,
+    yearKey: Int
+) {
+    val peakIndex = remember(buckets) {
+        val maxVal = buckets.maxOfOrNull { it.amountCent } ?: 0L
+        if (maxVal <= 0L) 0 else buckets.indexOfFirst { it.amountCent == maxVal }.coerceAtLeast(0)
+    }
+    var selectedIdx by remember(yearKey) { mutableIntStateOf(peakIndex) }
+    val safeIdx = selectedIdx.coerceIn(0, (buckets.size - 1).coerceAtLeast(0))
+    val activeBucket = buckets.getOrNull(safeIdx)
+    val maxVal = maxOf(buckets.maxOfOrNull { it.amountCent } ?: 0L, avgRefCent, 1L)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = EmeraldTokens.TextPrimary
+            )
+            if (activeBucket != null) {
+                TabularAmountText(
+                    text = "${activeBucket.label} · ¥${formatCent(activeBucket.amountCent)}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                    color = if (activeBucket.amountCent > 0L) Color(0xFF2563EB) else EmeraldTokens.TextMuted,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        if (avgRefCent > 0L) {
+            Spacer(Modifier.height(4.dp))
+            DashedAvgLegend(label = "月均", amountCent = avgRefCent)
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(94.dp)
+        ) {
+            // Monthly average dashed line across the bar plot area (64dp tall)
+            if (avgRefCent > 0L) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(64.dp)
+                        .align(Alignment.TopCenter)
+                ) {
+                    val frac = (avgRefCent.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f)
+                    val y = size.height - frac * 58.dp.toPx()
+                    drawLine(
+                        color = Color(0xFFCBD5E1),
+                        start = Offset(0f, y),
+                        end = Offset(size.width, y),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.Bottom
+            ) {
+                buckets.forEachIndexed { idx, b ->
+                    val fraction = (b.amountCent.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f)
+                    val isSelected = idx == safeIdx
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { selectedIdx = idx },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .height(64.dp)
+                                .fillMaxWidth(),
+                            contentAlignment = Alignment.BottomCenter
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(12.dp)
+                                    .height(((fraction * 58f).coerceAtLeast(if (b.amountCent > 0L) 6f else 3f)).dp)
+                                    .clip(RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp))
+                                    .background(
+                                        when {
+                                            b.amountCent == 0L -> Color(0xFFECEFF4)
+                                            isSelected -> Color(0xFF3B82F6)
+                                            else -> Color(0xFFCBD5E1)
+                                        }
+                                    )
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = b.label.removeSuffix("月"),
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontFeatureSettings = "tnum"),
+                            color = if (isSelected) EmeraldTokens.TextPrimary else EmeraldTokens.TextMuted,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DashedAvgLegend(
+    label: String,
+    amountCent: Long
+) {
+    val formatted = if (amountCent < 100L) {
+        formatCent(amountCent)
+    } else {
+        val wholeYuan = (amountCent + 50L) / 100L
+        String.format(Locale.US, "%,d", wholeYuan)
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Canvas(
+            modifier = Modifier
+                .width(18.dp)
+                .height(6.dp)
+        ) {
+            val y = size.height / 2f
+            val dashW = 4.dp.toPx()
+            val gapW = 3.dp.toPx()
+            val stroke = 1.4.dp.toPx()
+            val color = Color(0xFF94A3B8)
+            for (i in 0 until 3) {
+                val startX = i * (dashW + gapW)
+                drawLine(
+                    color = color,
+                    start = Offset(startX, y),
+                    end = Offset(startX + dashW, y),
+                    strokeWidth = stroke,
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+        Text(
+            text = "$label ¥$formatted",
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, fontFeatureSettings = "tnum"),
+            color = EmeraldTokens.TextMuted
+        )
+    }
+}
+
+@Composable
 private fun PeriodToggleChip(label: String, selected: Boolean, onClick: () -> Unit) {
     Box(
         modifier = Modifier
@@ -550,15 +1191,6 @@ private fun MiniStatCol(label: String, value: String) {
     }
 }
 
-// Vibrant, crisp fintech palette for clear category distinction on white cards
-private val VibrantChartPalette = listOf(
-    Color(0xFF4F7CFF), // 活力宝蓝
-    Color(0xFF10B981), // 翡翠青绿
-    Color(0xFFFF6B57), // 暖珊瑚红
-    Color(0xFFF59E0B), // 明快琥珀
-    Color(0xFF8B5CF6), // 优雅紫罗兰
-    Color(0xFF06B6D4)  // 清透青蓝
-)
 private val OtherSliceColor = Color(0xFF94A3B8)
 
 internal fun computeDonutVisualSweeps(
@@ -679,19 +1311,18 @@ private fun SegmentedDonutChart(
             val restCent = rest.sumOf { it.totalCent }
             val restRatio = rest.sumOf { it.ratio.toDouble() }.toFloat()
             val restCount = rest.sumOf { it.count }
-            top + CategoryStat("其它", restCent, restCount, restRatio)
+            top + CategoryStat(FALLBACK_CATEGORY, restCent, restCount, restRatio)
         }
     }
     val focusedStat = remember(displayStats, selectedCategory) {
         if (selectedCategory == null) null
         else displayStats.firstOrNull { it.category == selectedCategory }
     }
-    // Center displays the clicked category, or defaults to the largest category
     val centerStat = focusedStat ?: displayStats.firstOrNull()
     val itemColors = remember(displayStats) {
-        displayStats.mapIndexed { idx, item ->
-            if (item.category == "其它") OtherSliceColor
-            else VibrantChartPalette[idx % VibrantChartPalette.size]
+        displayStats.map { item ->
+            if (item.category == FALLBACK_CATEGORY) OtherSliceColor
+            else categoryAccentColor(item.category)
         }
     }
     val visualSweeps = remember(displayStats) {
@@ -715,7 +1346,7 @@ private fun SegmentedDonutChart(
             )
             if (stats.size > 5) {
                 Text(
-                    text = "前五分类与其它",
+                    text = "前五分类与其他",
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
                     color = EmeraldTokens.TextMuted
                 )
@@ -727,7 +1358,6 @@ private fun SegmentedDonutChart(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Left chunky donut with percentage labels inside slices
             Box(
                 modifier = Modifier
                     .size(144.dp)
@@ -775,7 +1405,6 @@ private fun SegmentedDonutChart(
                         val sliceColor = itemColors[idx]
 
                         if (displayStats.size == 1) {
-                            // Single 100% category: draw a seamless full 360° ring without seam notch
                             drawCircle(
                                 color = sliceColor,
                                 radius = (innerR + outerR) / 2f,
@@ -837,7 +1466,6 @@ private fun SegmentedDonutChart(
                 }
             }
 
-            // Right compact legend: top 5 + "其它" with amounts
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -875,57 +1503,6 @@ private fun SegmentedDonutChart(
                         )
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MinimalBarChart(
-    buckets: List<BarBucket>,
-    modifier: Modifier = Modifier
-) {
-    val maxVal = buckets.maxOfOrNull { it.amountCent }?.coerceAtLeast(1L) ?: 1L
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.Bottom
-    ) {
-        for (b in buckets) {
-            val fraction = (b.amountCent.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f)
-            val isPeak = b.amountCent > 0L && b.amountCent == maxVal
-            Column(
-                modifier = Modifier.weight(1f),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Bottom
-            ) {
-                Box(
-                    modifier = Modifier
-                        .height(78.dp)
-                        .fillMaxWidth(),
-                    contentAlignment = Alignment.BottomCenter
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(if (buckets.size > 8) 10.dp else 18.dp)
-                            .height(((fraction * 72f).coerceAtLeast(if (b.amountCent > 0L) 6f else 3f)).dp)
-                            .clip(RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp))
-                            .background(
-                                when {
-                                    b.amountCent == 0L -> Color(0xFFECEFF4)
-                                    isPeak -> EmeraldTokens.CharcoalTop
-                                    else -> Color(0xFFCBD5E1)
-                                }
-                            )
-                    )
-                }
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = b.label,
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                    color = if (isPeak) EmeraldTokens.TextPrimary else EmeraldTokens.TextMuted,
-                    maxLines = 1
-                )
             }
         }
     }

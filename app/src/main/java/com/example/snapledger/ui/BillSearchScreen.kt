@@ -50,7 +50,9 @@ import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillType
 import com.example.snapledger.data.formatCent
 import com.example.snapledger.data.formatCentPlain
+import com.example.snapledger.domain.BillListRow
 import com.example.snapledger.domain.LocalRegexParser
+import com.example.snapledger.domain.buildBillTimelineRows
 import kotlinx.coroutines.delay
 import java.time.ZoneId
 

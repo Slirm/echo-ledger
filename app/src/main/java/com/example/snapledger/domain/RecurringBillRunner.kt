@@ -86,6 +86,7 @@ object RecurringBillRunner {
      * Evaluates all enabled recurring rules and inserts due bills up to [today].
      * Respects each rule's [RecurringBill.startDate] and [RecurringBill.endMode].
      */
+    @Synchronized
     fun runDue(context: Context, today: LocalDate = LocalDate.now()): Int {
         val settings = SnapLedgerApp.settings.current()
         if (settings.recurringBills.none { it.enabled }) return 0

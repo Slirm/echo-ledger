@@ -20,38 +20,52 @@ class SnapLedgerApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         db = LedgerDb(this)
         settings = SettingsStore(this)
         BillNotifier.ensureChannel(this)
-        registerGlobalScreenshotObserver()
+        syncScreenshotObserverInternal(settings.current().enableScreenshotMonitor)
         RecurringBillWorker.schedule(this)
         appScope.launch {
             db.refreshFlows()
-            RecurringBillRunner.runDue(applicationContext)
             LocalOcrEngine.warmup()
         }
     }
 
-    private fun registerGlobalScreenshotObserver() {
-        if (screenshotObserver != null) return
-        val observer = ScreenshotObserver(applicationContext, appScope)
-        runCatching {
-            contentResolver.registerContentObserver(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                true,
-                observer
-            )
-            screenshotObserver = observer
+    @Synchronized
+    private fun syncScreenshotObserverInternal(enabled: Boolean) {
+        if (enabled) {
+            if (screenshotObserver != null) return
+            val observer = ScreenshotObserver(applicationContext, appScope)
+            runCatching {
+                contentResolver.registerContentObserver(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    true,
+                    observer
+                )
+                screenshotObserver = observer
+            }
+        } else {
+            val existing = screenshotObserver ?: return
+            screenshotObserver = null
+            runCatching { contentResolver.unregisterContentObserver(existing) }
         }
     }
 
     companion object {
         val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+        @Volatile
+        private var instance: SnapLedgerApp? = null
+
         lateinit var db: LedgerDb
             private set
         lateinit var settings: SettingsStore
             private set
+
+        fun syncScreenshotObserver(enabled: Boolean) {
+            instance?.syncScreenshotObserverInternal(enabled)
+        }
 
         fun runDueRecurringAsync(context: Context) {
             val appCtx = context.applicationContext

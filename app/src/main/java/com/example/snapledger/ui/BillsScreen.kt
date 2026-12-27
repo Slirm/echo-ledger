@@ -89,7 +89,10 @@ import com.example.snapledger.collector.PaymentAccessibilityService
 import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillType
 import com.example.snapledger.data.formatCent
+import com.example.snapledger.domain.BillListRow
 import com.example.snapledger.domain.LocalRegexParser
+import com.example.snapledger.domain.buildBillTimelineRows
+import com.example.snapledger.domain.computeHomeMonthRange
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.LocalDate
@@ -97,64 +100,7 @@ import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-private val DAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM月dd日 E")
-private val DAY_WITH_YEAR_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy年MM月dd日 E")
 internal val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
-
-internal sealed interface BillListRow {
-    data class DayHeader(val dayKey: String, val label: String, val dayExpenseCent: Long) : BillListRow
-    data class BillItem(val bill: Bill, val isFirstInDay: Boolean, val isLastInDay: Boolean) : BillListRow
-}
-
-internal fun buildBillTimelineRows(bills: List<Bill>, zone: ZoneId): List<BillListRow> {
-    val currentYear = LocalDate.now(zone).year
-    val grouped = bills
-        .sortedByDescending { it.occurredAt }
-        .groupBy { Instant.ofEpochMilli(it.occurredAt).atZone(zone).toLocalDate() }
-    return buildList {
-        for ((date, list) in grouped) {
-            val dayExp = list.filter { it.type == BillType.EXPENSE }.sumOf { it.amountCent }
-            val dayRef = list.filter { it.type == BillType.REFUND }.sumOf { it.amountCent }
-            val dayExpense = (dayExp - dayRef).coerceAtLeast(0L)
-            val fmt = if (date.year == currentYear) DAY_FMT else DAY_WITH_YEAR_FMT
-            add(BillListRow.DayHeader(date.toString(), date.format(fmt), dayExpense))
-            list.forEachIndexed { idx, bill ->
-                add(
-                    BillListRow.BillItem(
-                        bill = bill,
-                        isFirstInDay = idx == 0,
-                        isLastInDay = idx == list.lastIndex
-                    )
-                )
-            }
-        }
-    }
-}
-
-internal fun computeHomeMonthRange(
-    earliestBillMonth: YearMonth?,
-    currentMonth: YearMonth,
-    minLookbackMonths: Long = 0L,
-    maxLookbackMonths: Long = 120L
-): List<YearMonth> {
-    val defaultEarliest = currentMonth.minusMonths(minLookbackMonths)
-    val floorMonth = currentMonth.minusMonths(maxLookbackMonths)
-    val candidate = if (earliestBillMonth != null && earliestBillMonth.isBefore(defaultEarliest)) {
-        earliestBillMonth
-    } else defaultEarliest
-    val start = when {
-        candidate.isBefore(floorMonth) -> floorMonth
-        candidate.isAfter(currentMonth) -> currentMonth
-        else -> candidate
-    }
-    return buildList {
-        var cursor = start
-        while (!cursor.isAfter(currentMonth)) {
-            add(cursor)
-            cursor = cursor.plusMonths(1)
-        }
-    }
-}
 
 @Composable
 fun BillsScreen(

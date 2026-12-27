@@ -30,7 +30,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -533,16 +532,10 @@ private fun CategoryEditDialog(
     var name by remember(initialName) { mutableStateOf(initialName.orEmpty()) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = EmeraldTokens.DialogBg,
-        title = {
-            Text(
-                text = if (initialName == null) "新增$kindLabel" else "编辑$kindLabel",
-                color = EmeraldTokens.TextPrimary
-            )
-        },
-        text = {
+    SnapDialog(
+        title = if (initialName == null) "新增$kindLabel" else "编辑$kindLabel",
+        onDismiss = onDismiss,
+        content = {
             Column(
                 modifier = Modifier
                     .imePadding()
@@ -599,28 +592,42 @@ private fun CategoryEditDialog(
                 }
             }
         },
-        confirmButton = {
-            Row {
+        actions = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SnapDialogActionButton(
+                    text = "取消",
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                    containerColor = EmeraldTokens.TagBg,
+                    contentColor = EmeraldTokens.TextSecondary
+                )
                 if (onDelete != null) {
-                    TextButton(onClick = onDelete) {
-                        Text("删除", color = EmeraldTokens.DangerCoral)
-                    }
+                    SnapDialogActionButton(
+                        text = "删除",
+                        onClick = onDelete,
+                        modifier = Modifier.weight(1f),
+                        containerColor = EmeraldTokens.DangerCoral.copy(alpha = 0.12f),
+                        contentColor = EmeraldTokens.DangerCoral
+                    )
                 }
-                TextButton(onClick = {
-                    val trimmed = name.trim()
-                    when {
-                        trimmed.isEmpty() -> errorMsg = "请输入分类名称"
-                        trimmed != initialName && trimmed in existingCategories -> errorMsg = "该分类已存在"
-                        else -> onSave(trimmed)
-                    }
-                }) {
-                    Text("保存", color = EmeraldTokens.Emerald, fontWeight = FontWeight.Bold)
-                }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消", color = EmeraldTokens.TextSecondary)
+                SnapDialogActionButton(
+                    text = "保存",
+                    onClick = {
+                        val trimmed = name.trim()
+                        when {
+                            trimmed.isEmpty() -> errorMsg = "请输入分类名称"
+                            trimmed != initialName && trimmed in existingCategories -> errorMsg = "该分类已存在"
+                            else -> onSave(trimmed)
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    containerColor = EmeraldTokens.CharcoalTop,
+                    contentColor = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
     )
@@ -644,16 +651,10 @@ private fun MerchantRuleEditDialog(
     }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = EmeraldTokens.DialogBg,
-        title = {
-            Text(
-                text = if (initial == null) "新增商户规则" else "编辑商户规则",
-                color = EmeraldTokens.TextPrimary
-            )
-        },
-        text = {
+    SnapDialog(
+        title = if (initial == null) "新增商户规则" else "编辑商户规则",
+        onDismiss = onDismiss,
+        content = {
             Column(
                 modifier = Modifier
                     .imePadding()
@@ -709,28 +710,42 @@ private fun MerchantRuleEditDialog(
                 }
             }
         },
-        confirmButton = {
-            Row {
+        actions = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SnapDialogActionButton(
+                    text = "取消",
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                    containerColor = EmeraldTokens.TagBg,
+                    contentColor = EmeraldTokens.TextSecondary
+                )
                 if (onDelete != null) {
-                    TextButton(onClick = onDelete) {
-                        Text("删除", color = EmeraldTokens.DangerCoral)
-                    }
+                    SnapDialogActionButton(
+                        text = "删除",
+                        onClick = onDelete,
+                        modifier = Modifier.weight(1f),
+                        containerColor = EmeraldTokens.DangerCoral.copy(alpha = 0.12f),
+                        contentColor = EmeraldTokens.DangerCoral
+                    )
                 }
-                TextButton(onClick = {
-                    val trimmed = keyword.trim()
-                    when {
-                        trimmed.isEmpty() -> errorMsg = "请输入商户名或关键词"
-                        selectedCategory.isBlank() -> errorMsg = "请选择一个分类"
-                        else -> onSave(initial?.keyword.orEmpty(), trimmed, selectedCategory)
-                    }
-                }) {
-                    Text("保存", color = EmeraldTokens.Emerald, fontWeight = FontWeight.Bold)
-                }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消", color = EmeraldTokens.TextSecondary)
+                SnapDialogActionButton(
+                    text = "保存",
+                    onClick = {
+                        val trimmed = keyword.trim()
+                        when {
+                            trimmed.isEmpty() -> errorMsg = "请输入商户名或关键词"
+                            selectedCategory.isBlank() -> errorMsg = "请选择一个分类"
+                            else -> onSave(initial?.keyword.orEmpty(), trimmed, selectedCategory)
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    containerColor = EmeraldTokens.CharcoalTop,
+                    contentColor = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
     )

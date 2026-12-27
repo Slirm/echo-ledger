@@ -87,6 +87,9 @@ class ScreenshotObserver(
 
     private suspend fun pollAndProcessById(id: Long, initialRow: CandidateRow? = null) {
         var row = initialRow ?: queryRowById(id)
+        if (row == null || row.isPending) {
+            PaymentAccessibilityService.triggerFromPendingMediaInsert(System.currentTimeMillis())
+        }
         var attempts = 0
         // Tight 45ms polling while system screenshot service finishes flushing JPEG bytes
         while (attempts < 18) {
@@ -110,6 +113,9 @@ class ScreenshotObserver(
                         return
                     }
                     markSeen(id)
+                    if (BillPipeline.wasInstantScreenshotAlreadyHandled(row.dateAddedSec)) {
+                        return
+                    }
                     val targetUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
                     BillPipeline.processImageUri(
                         context = context,

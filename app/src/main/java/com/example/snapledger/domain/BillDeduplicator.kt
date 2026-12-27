@@ -3,6 +3,7 @@ package com.example.snapledger.domain
 import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillSource
 import com.example.snapledger.data.LedgerDb
+import com.example.snapledger.data.isFallbackCategory
 import kotlin.math.abs
 
 data class UpsertResult(
@@ -75,7 +76,7 @@ object BillDeduplicator {
                 incomingCleansPollutedMerchant ||
                 (incomingSpec == targetSpec &&
                     incoming.merchant.length > target.merchant.length &&
-                    incoming.merchant.contains(target.merchant)))
+                    incoming.merchant.startsWith(target.merchant)))
         val preferIncoming = incomingStrictlyRicher || incomingUpgradesSameRichness
         val preferDetailFields = preferIncoming || incomingMoreSpecific || incomingCleansPollutedMerchant
 
@@ -84,7 +85,7 @@ object BillDeduplicator {
             preferIncoming && incomingSpec >= targetSpec && incomingSpec > 0 -> incoming.merchant
             incomingSpec == targetSpec && incomingSpec > 0 &&
                 incoming.merchant.length > target.merchant.length &&
-                incoming.merchant.contains(target.merchant) -> incoming.merchant
+                incoming.merchant.startsWith(target.merchant) -> incoming.merchant
             targetSpec > 0 -> target.merchant
             incoming.merchant.isNotBlank() -> incoming.merchant
             else -> target.merchant
@@ -102,16 +103,18 @@ object BillDeduplicator {
             else -> ""
         }
         val mergedCategory = when {
-            preferIncoming && incoming.category != "其他" -> incoming.category
-            incomingMoreSpecific && target.category in setOf("", "其他", "购物") &&
-                incoming.category.isNotBlank() && incoming.category != "其他" -> incoming.category
-            target.category != "其他" -> target.category
+            preferIncoming && !isFallbackCategory(incoming.category) -> incoming.category
+            incomingMoreSpecific && (isFallbackCategory(target.category) || target.category == "购物") &&
+                !isFallbackCategory(incoming.category) -> incoming.category
+            !isFallbackCategory(target.category) -> target.category
             else -> incoming.category
         }
         val mergedPayMethod = mergePayMethod(target.payMethod, incoming.payMethod)
         val mergedSource = if (incoming.source.richness >= target.source.richness) incoming.source else target.source
         val preferIncomingTime = preferIncoming ||
             (incomingMoreSpecific && LocalRegexParser.extractTransactionId(incoming.rawText) != null)
+
+        val mergedPlatformTag = target.platformTag.ifBlank { incoming.platformTag }
 
         return target.copy(
             merchant = mergedMerchant,
@@ -121,7 +124,8 @@ object BillDeduplicator {
             source = mergedSource,
             occurredAt = if (preferIncomingTime) incoming.occurredAt else target.occurredAt,
             rawText = if (preferDetailFields && incoming.rawText.isNotBlank()) incoming.rawText else target.rawText,
-            isDraft = target.isDraft && incoming.isDraft
+            isDraft = target.isDraft && incoming.isDraft,
+            platformTag = mergedPlatformTag
         )
     }
 
@@ -197,9 +201,8 @@ object BillDeduplicator {
         val ruleCat = ruleLookup(detailBill.merchant)?.takeIf { it.isNotBlank() }
         val mergedCategory = when {
             ruleCat != null -> ruleCat
-            target.category in setOf("", "其他", "购物") &&
-                detailBill.category.isNotBlank() &&
-                detailBill.category != "其他" -> detailBill.category
+            (isFallbackCategory(target.category) || target.category == "购物") &&
+                !isFallbackCategory(detailBill.category) -> detailBill.category
             else -> target.category
         }
         return target.copy(
@@ -209,7 +212,8 @@ object BillDeduplicator {
             payMethod = mergePayMethod(target.payMethod, detailBill.payMethod),
             occurredAt = detailBill.occurredAt,
             rawText = detailBill.rawText.ifBlank { target.rawText },
-            isDraft = false
+            isDraft = false,
+            platformTag = target.platformTag.ifBlank { detailBill.platformTag }
         )
     }
 
@@ -224,14 +228,7 @@ object BillDeduplicator {
         val detailTxId = LocalRegexParser.extractTransactionId(detailBill.rawText)
         val candidates = buildList {
             if (detailTxId != null) {
-                val all = db.billsFlow.value.ifEmpty { db.getAllBills() }
-                addAll(
-                    all.filter {
-                        it.amountCent == detailBill.amountCent &&
-                            it.type == detailBill.type &&
-                            it.rawText.contains(detailTxId)
-                    }
-                )
+                addAll(db.findByTxId(detailTxId, amountCent = detailBill.amountCent, type = detailBill.type))
             }
             val recent = db.findRecentByAmountAndType(
                 amountCent = detailBill.amountCent,
@@ -266,19 +263,18 @@ object BillDeduplicator {
                     source = incoming.source,
                     occurredAt = incoming.occurredAt,
                     rawText = incoming.rawText.ifBlank { draft.rawText },
-                    isDraft = false
+                    isDraft = false,
+                    platformTag = draft.platformTag.ifBlank { incoming.platformTag }
                 )
                 db.updateBill(updated)
                 return UpsertResult(updated, merged = true)
             }
         }
 
-        // 1. Global transaction ID check across all bills (catches repeat screenshots across any time span)
+        // 1. Global indexed transaction ID check across all bills (catches repeat screenshots across any time span)
         val incomingTxId = LocalRegexParser.extractTransactionId(incoming.rawText)
         if (incomingTxId != null) {
-            val existingByTx = db.billsFlow.value.firstOrNull {
-                it.amountCent == incoming.amountCent && it.rawText.contains(incomingTxId)
-            }
+            val existingByTx = db.findByTxId(incomingTxId, amountCent = incoming.amountCent).firstOrNull()
             if (existingByTx != null) {
                 val merged = mergePair(existingByTx, incoming)
                 val unchanged = merged.merchant == existingByTx.merchant &&

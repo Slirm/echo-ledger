@@ -12,8 +12,10 @@ import android.util.LruCache
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
 import com.example.snapledger.SnapLedgerApp
+import com.example.snapledger.data.BillSource
 import com.example.snapledger.domain.BillPipeline
 import com.example.snapledger.domain.LiveScreenBillParser
 import com.example.snapledger.domain.LocalOcrEngine
@@ -34,12 +36,22 @@ class PaymentAccessibilityService : AccessibilityService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var banner: BillFloatingBanner? = null
     private var inspectJob: Job? = null
+    private var screenshotCaptureJob: Job? = null
 
     @Volatile
     private var paymentArmedUntilMs: Long = 0L
 
     @Volatile
     private var lastAutoScreenshotAtMs: Long = 0L
+
+    @Volatile
+    private var lastInstantScreenshotAtMs: Long = 0L
+
+    @Volatile
+    private var screenshotOverlayLatched: Boolean = false
+
+    @Volatile
+    private var lastForegroundAppPkg: String = ""
 
     @Volatile
     private var lastWindowClass: String = ""
@@ -91,16 +103,53 @@ class PaymentAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val ev = event ?: return
-        val eventPkg = ev.packageName?.toString().orEmpty()
-        if (eventPkg == packageName) return
 
+        if (ev.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            if (!SnapLedgerApp.settings.current().enableScreenshotMonitor) return
+            val hasOverlay = hasVisibleScreenshotOverlayWindow()
+            if (hasOverlay && !screenshotOverlayLatched) {
+                screenshotOverlayLatched = true
+                triggerInstantScreenshotCapture(
+                    reason = "windows",
+                    triggerAtMs = System.currentTimeMillis(),
+                    allowOcrTakeScreenshot = true
+                )
+            } else if (!hasOverlay && screenshotOverlayLatched) {
+                screenshotOverlayLatched = false
+            }
+            return
+        }
+
+        val eventPkg = ev.packageName?.toString().orEmpty()
         val isWindowSwitch = ev.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
         if (!isWindowSwitch && ev.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
             return
         }
 
+        val cls = ev.className?.toString().orEmpty()
+        if (eventPkg != packageName && isScreenshotOverlayWindow(eventPkg, cls)) {
+            if (SnapLedgerApp.settings.current().enableScreenshotMonitor &&
+                (isWindowSwitch || !screenshotOverlayLatched)
+            ) {
+                screenshotOverlayLatched = true
+                triggerInstantScreenshotCapture(
+                    reason = "overlay",
+                    triggerAtMs = System.currentTimeMillis(),
+                    allowOcrTakeScreenshot = true
+                )
+            }
+            return
+        }
+
+        if (eventPkg.isNotBlank() && !isSystemOverlayPackage(eventPkg)) {
+            lastForegroundAppPkg = eventPkg
+            if (screenshotOverlayLatched && System.currentTimeMillis() - lastInstantScreenshotAtMs >= 800L) {
+                screenshotOverlayLatched = false
+            }
+        }
+        if (eventPkg == packageName) return
+
         if (isWindowSwitch) {
-            val cls = ev.className?.toString().orEmpty()
             if (cls.isNotBlank() &&
                 !cls.startsWith("android.widget.") &&
                 !cls.startsWith("android.view.") &&
@@ -153,6 +202,154 @@ class PaymentAccessibilityService : AccessibilityService() {
             runInspectPass(resolvedPkg, isWindowSwitch = false)
             flushPendingRescanIfNeeded()
         }
+    }
+
+    private fun isSystemOverlayPackage(pkg: String): Boolean =
+        pkg == "com.android.systemui" ||
+            pkg == "com.miui.screenshot" ||
+            pkg.contains("screenshot", ignoreCase = true) ||
+            pkg == "com.samsung.android.app.smartcapture" ||
+            pkg.contains("inputmethod", ignoreCase = true) ||
+            pkg.contains("keyboard", ignoreCase = true)
+
+    private fun isScreenshotOverlayWindow(pkg: String, clsOrTitle: String): Boolean {
+        if (pkg == packageName) return false
+        if (clsOrTitle.contains("Edit", ignoreCase = true) ||
+            clsOrTitle.contains("Setting", ignoreCase = true) ||
+            clsOrTitle.contains("Gallery", ignoreCase = true)
+        ) {
+            return false
+        }
+        return pkg == "com.miui.screenshot" ||
+            pkg.contains("screenshot", ignoreCase = true) ||
+            pkg == "com.samsung.android.app.smartcapture" ||
+            clsOrTitle.contains("Screenshot", ignoreCase = true)
+    }
+
+    private fun hasVisibleScreenshotOverlayWindow(): Boolean = runCatching {
+        windows.any { win ->
+            val title = win.title?.toString().orEmpty()
+            val pkg = win.root?.packageName?.toString().orEmpty()
+            isScreenshotOverlayWindow(pkg, title)
+        }
+    }.getOrDefault(false)
+
+    private fun resolveUnderlyingAppPackage(): String {
+        val fromWindows = runCatching {
+            windows
+                .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .sortedByDescending { it.layer }
+                .mapNotNull { it.root?.packageName?.toString() }
+                .firstOrNull { pkg -> pkg.isNotBlank() && !isSystemOverlayPackage(pkg) }
+        }.getOrNull()
+        return fromWindows ?: lastForegroundAppPkg
+    }
+
+    private fun isIgnoredScreenshotTarget(pkg: String): Boolean =
+        pkg.isBlank() ||
+            pkg == packageName ||
+            pkg == "com.miui.home" ||
+            pkg.contains("launcher", ignoreCase = true) ||
+            pkg.contains("camera", ignoreCase = true)
+
+    private fun triggerInstantScreenshotCapture(
+        reason: String,
+        triggerAtMs: Long,
+        allowOcrTakeScreenshot: Boolean
+    ) {
+        if (!SnapLedgerApp.settings.current().enableScreenshotMonitor) return
+        if (triggerAtMs - lastInstantScreenshotAtMs < 1_500L) return
+        val targetPkg = resolveUnderlyingAppPackage()
+        if (isIgnoredScreenshotTarget(targetPkg)) return
+
+        lastInstantScreenshotAtMs = triggerAtMs
+        BillPipeline.markInstantScreenshotStarted(triggerAtMs)
+        screenshotCaptureJob?.cancel()
+        screenshotCaptureJob = serviceScope.launch {
+            val startNs = System.nanoTime()
+            val (nodeText, nodeCount) = extractActiveScreenText(targetPkg)
+            val canOcrFallback = allowOcrTakeScreenshot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+            if (nodeText.isNotBlank()) {
+                val (handled, msg) = BillPipeline.processCapturedScreenText(
+                    context = applicationContext,
+                    rawText = nodeText,
+                    source = BillSource.SCREENSHOT,
+                    occurredAt = triggerAtMs,
+                    sourceAppHint = targetPkg,
+                    fallbackSummary = "截屏即时识别",
+                    requireConcreteMerchant = canOcrFallback
+                )
+                if (handled) {
+                    BillPipeline.markInstantScreenshotSucceeded(triggerAtMs)
+                    val costMs = (System.nanoTime() - startNs) / 1_000_000L
+                    appendDiagLog("截屏秒级识别($reason/${costMs}ms/节点=$nodeCount): $targetPkg -> $msg")
+                    return@launch
+                }
+            }
+            if (canOcrFallback) {
+                // Wait briefly for OEM screenshot flash animation to clear before direct OCR capture.
+                delay(260L)
+                captureScreenshotOcrDirect(targetPkg, triggerAtMs, reason)
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun captureScreenshotOcrDirect(
+        targetPkg: String,
+        triggerAtMs: Long,
+        reason: String
+    ) {
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastAutoScreenshotAtMs
+        if (elapsed < 1_150L) {
+            delay(1_150L - elapsed)
+        }
+        lastAutoScreenshotAtMs = System.currentTimeMillis()
+
+        takeScreenshot(
+            Display.DEFAULT_DISPLAY,
+            mainExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    val softBitmap = runCatching {
+                        val hwBuffer = screenshot.hardwareBuffer
+                        val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
+                        val copied = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                        hwBuffer.close()
+                        hwBitmap?.recycle()
+                        copied
+                    }.getOrNull() ?: return
+
+                    serviceScope.launch {
+                        try {
+                            val ocrText = runCatching { LocalOcrEngine.recognizeBitmap(softBitmap) }
+                                .getOrDefault("")
+                            val (handled, msg) = BillPipeline.processCapturedScreenText(
+                                context = applicationContext,
+                                rawText = ocrText,
+                                source = BillSource.SCREENSHOT,
+                                occurredAt = triggerAtMs,
+                                sourceAppHint = targetPkg
+                            )
+                            if (handled) {
+                                BillPipeline.markInstantScreenshotSucceeded(triggerAtMs)
+                                val costMs = System.currentTimeMillis() - triggerAtMs
+                                appendDiagLog("截屏直连OCR($reason/${costMs}ms): $targetPkg -> $msg")
+                            }
+                        } finally {
+                            if (!softBitmap.isRecycled) {
+                                softBitmap.recycle()
+                            }
+                        }
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    Log.d("SnapLedgerA11y", "Instant screenshot OCR failed code=$errorCode")
+                }
+            }
+        )
     }
 
     private suspend fun runInspectPass(pkg: String, isWindowSwitch: Boolean) {
@@ -580,6 +777,15 @@ class PaymentAccessibilityService : AccessibilityService() {
 
         fun getRecentDiagnosticLogs(): List<String> = synchronized(diagLogs) {
             diagLogs.toList().asReversed()
+        }
+
+        fun triggerFromPendingMediaInsert(triggerAtMs: Long = System.currentTimeMillis()) {
+            val inst = activeInstance ?: return
+            inst.triggerInstantScreenshotCapture(
+                reason = "media_pending",
+                triggerAtMs = triggerAtMs,
+                allowOcrTakeScreenshot = inst.hasVisibleScreenshotOverlayWindow()
+            )
         }
 
         fun showFloatingBanner(

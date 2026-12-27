@@ -96,6 +96,9 @@ object LocalOcrEngine {
         }
     }
 
+    private fun isModernBannerMetaRow(rowText: String): Boolean =
+        rowText.contains("撤销") && (rowText.contains("·") || rowText.contains("・"))
+
     private fun isSelfBannerSignatureRow(rowText: String): Boolean =
         rowText.contains("已自动记账") ||
             rowText.contains("已合并记账") ||
@@ -103,6 +106,7 @@ object LocalOcrEngine {
             rowText.contains("下次同商户自动归类") ||
             rowText.contains("换分类") ||
             rowText.contains("改分类") ||
+            isModernBannerMetaRow(rowText) ||
             (rowText.contains("撤销") && (rowText.contains("编辑") || rowText.contains("分类")))
 
     /**
@@ -172,6 +176,7 @@ object LocalOcrEngine {
         var sigMinTop = Int.MAX_VALUE
         var sigMaxBottom = Int.MIN_VALUE
         var sigMaxH = 0
+        var hasModernBanner = false
         for (row in rows) {
             row.sortBy { it.left }
             val rowTop = row.minOf { it.top }
@@ -180,6 +185,7 @@ object LocalOcrEngine {
             if (rowCenterY > topBannerZoneLimitY) continue
             val rowText = row.joinToString("  ") { it.text }
             if (isSelfBannerSignatureRow(rowText)) {
+                if (isModernBannerMetaRow(rowText)) hasModernBanner = true
                 if (rowTop < sigMinTop) sigMinTop = rowTop
                 if (rowBottom > sigMaxBottom) sigMaxBottom = rowBottom
                 val h = (rowBottom - rowTop).coerceAtLeast(16)
@@ -188,7 +194,8 @@ object LocalOcrEngine {
         }
 
         val hasSelfBanner = sigMinTop <= sigMaxBottom
-        val exciseMinY = if (hasSelfBanner) sigMinTop - sigMaxH * 1.8f else Float.NaN
+        val upwardMultiplier = if (hasModernBanner) 2.8f else 1.8f
+        val exciseMinY = if (hasSelfBanner) sigMinTop - sigMaxH * upwardMultiplier else Float.NaN
         val exciseMaxY = if (hasSelfBanner) sigMaxBottom + sigMaxH * 0.35f else Float.NaN
 
         return buildString {
