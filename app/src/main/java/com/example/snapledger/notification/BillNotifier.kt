@@ -70,15 +70,10 @@ object BillNotifier {
 
         val notifId = 1000 + (bill.id % 1_000_000L).toInt()
         val sign = if (bill.type == BillType.EXPENSE) "-" else "+"
-        val prefix = when {
-            bill.isDraft -> "草稿待精修"
-            merged -> "已合并记账"
-            else -> "已自动记账"
-        }
-        val title = "$prefix  ${sign}¥${formatCent(bill.amountCent)}"
+        val merchantOrType = bill.merchant.ifBlank { if (bill.type == BillType.EXPENSE) "支出" else "收入" }
+        val title = "$merchantOrType  ${sign}¥${formatCent(bill.amountCent)}"
         val detail = listOfNotNull(
             bill.category.takeIf { it.isNotBlank() },
-            bill.merchant.takeIf { it.isNotBlank() },
             bill.payMethod.takeIf { it.isNotBlank() }
         ).joinToString(" · ")
 
@@ -127,7 +122,6 @@ object BillNotifier {
             .setTimeoutAfter(18_000L)
             .setContentIntent(editPi)
             .addAction(0, "撤销", undoPi)
-            .addAction(0, "改分类", editPi)
             .build()
 
         NotificationManagerCompat.from(context).notify(notifId, notification)

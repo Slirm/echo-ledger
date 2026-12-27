@@ -56,21 +56,30 @@ class BillNotificationService : NotificationListenerService() {
 
     companion object {
         private val allowedPackages = setOf(
-            "com.tencent.mm",                  // 微信
-            "com.eg.android.AlipayGphone",     // 支付宝
-            "com.android.mms",                 // 系统短信 / 小米短信
+            "com.tencent.mm",                        // 微信
+            "com.eg.android.AlipayGphone",           // 支付宝
+            "com.android.mms",                       // 系统短信 / 小米短信
             "com.google.android.apps.messaging",
-            "com.unionpay",                    // 云闪付
-            "cmb.pb",                          // 招商银行
-            "com.cmbchina.ccd.pluto.cmbActivity", // 掌上生活
-            "com.icbc",                        // 工商银行
-            "com.chinamworld.main",            // 建设银行
-            "com.android.bankabc",             // 农业银行
-            "com.chinamworld.bocmbci",         // 中国银行
-            "com.bankcomm.Bankcomm"            // 交通银行
+            "com.unionpay",                          // 云闪付
+            "cmb.pb",                                // 招商银行
+            "com.cmbchina.ccd.pluto.cmbActivity",    // 掌上生活
+            "com.icbc",                              // 工商银行
+            "com.chinamworld.main",                  // 建设银行
+            "com.android.bankabc",                   // 农业银行
+            "com.chinamworld.bocmbci",               // 中国银行
+            "com.bankcomm.Bankcomm",                 // 交通银行
+            "com.yitong.mbank.psbc",                 // 邮储银行
+            "com.pingan.paces.ccms",                 // 平安口袋银行
+            "com.spdbccc.app",                       // 浦大喜奔
+            "cn.com.spdb.mobilebank.per",            // 浦发银行
+            "com.ecitic.bank.mobile",                // 中信银行
+            "com.cebbank.mobile.cemb",               // 光大银行
+            "cn.com.cmbc.newmbank",                  // 民生银行
+            "com.cib.cibmb",                         // 兴业银行
+            "com.cgbchina.xpt",                      // 广发银行
+            "com.hxb.mobile.client"                  // 华夏银行
         )
 
-        fun isMonitoredPackage(pkg: String): Boolean =
-            pkg in allowedPackages || pkg.contains("bank", ignoreCase = true)
+        fun isMonitoredPackage(pkg: String): Boolean = pkg in allowedPackages
     }
 }

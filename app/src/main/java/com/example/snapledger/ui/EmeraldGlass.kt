@@ -14,7 +14,10 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,7 +28,10 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.window.Dialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -345,4 +351,118 @@ private suspend fun smoothScrollToTop(listState: LazyListState, density: Density
     if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
         listState.scrollToItem(0, 0)
     }
+}
+
+/**
+ * Unified dialog container used across the entire app so every confirmation,
+ * picker, and input dialog shares identical corners, elevation, padding, and button geometry.
+ */
+@Composable
+fun SnapDialog(
+    title: String,
+    onDismiss: () -> Unit,
+    headerAction: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+    actions: @Composable () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = EmeraldTokens.DialogBg,
+            shadowElevation = 12.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(20.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = EmeraldTokens.TextPrimary
+                    )
+                    headerAction?.invoke()
+                }
+                Spacer(Modifier.height(14.dp))
+                content()
+                Spacer(Modifier.height(18.dp))
+                actions()
+            }
+        }
+    }
+}
+
+@Composable
+fun SnapDialogActionButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    containerColor: Color = EmeraldTokens.TagBg,
+    contentColor: Color = EmeraldTokens.TextPrimary,
+    fontWeight: FontWeight = FontWeight.SemiBold
+) {
+    Box(
+        modifier = modifier
+            .height(44.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(containerColor)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = fontWeight,
+            color = contentColor,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+fun SnapConfirmDialog(
+    title: String,
+    message: String,
+    confirmText: String = "确认",
+    cancelText: String = "取消",
+    destructive: Boolean = false,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    SnapDialog(
+        title = title,
+        onDismiss = onDismiss,
+        content = {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = EmeraldTokens.TextSecondary
+            )
+        },
+        actions = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                SnapDialogActionButton(
+                    text = cancelText,
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                    containerColor = EmeraldTokens.TagBg,
+                    contentColor = EmeraldTokens.TextSecondary
+                )
+                SnapDialogActionButton(
+                    text = confirmText,
+                    onClick = onConfirm,
+                    modifier = Modifier.weight(1f),
+                    containerColor = if (destructive) EmeraldTokens.DangerCoral else EmeraldTokens.CharcoalTop,
+                    contentColor = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    )
 }

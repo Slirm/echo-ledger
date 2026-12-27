@@ -31,13 +31,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -49,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -407,11 +406,10 @@ fun SettingsScreen(
         var baseUrl by remember(settings) { mutableStateOf(settings.apiBaseUrl) }
         var apiKey by remember(settings) { mutableStateOf(settings.apiKey) }
         var modelName by remember(settings) { mutableStateOf(settings.modelName) }
-        AlertDialog(
-            onDismissRequest = { showAiConfigDialog = false },
-            containerColor = EmeraldTokens.DialogBg,
-            title = { Text("云端 AI 接口配置", color = EmeraldTokens.TextPrimary) },
-            text = {
+        SnapDialog(
+            title = "云端 AI 接口配置",
+            onDismiss = { showAiConfigDialog = false },
+            content = {
                 Column(
                     modifier = Modifier.imePadding().verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -440,27 +438,47 @@ fun SettingsScreen(
                     )
                 }
             },
-            confirmButton = {
-                Row {
-                    TextButton(onClick = {
-                        val draft = settings.copy(apiBaseUrl = baseUrl, apiKey = apiKey, modelName = modelName)
-                        onSaveSettings(draft)
-                        showAiConfigDialog = false
-                        showTip("正在测试 API 连通性…")
-                        scope.launch {
-                            val res = OpenAiBillClient.testConnection(draft)
-                            showTip(res.fold(onSuccess = { it }, onFailure = { "连接失败：${it.message}" }))
-                        }
-                    }) { Text("测连通", color = EmeraldTokens.AccentBlue) }
-                    TextButton(onClick = {
-                        onSaveSettings(settings.copy(apiBaseUrl = baseUrl, apiKey = apiKey, modelName = modelName))
-                        showTip("AI 配置已保存")
-                        showAiConfigDialog = false
-                    }) { Text("保存", color = EmeraldTokens.TextPrimary, fontWeight = FontWeight.Bold) }
+            actions = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SnapDialogActionButton(
+                        text = "取消",
+                        onClick = { showAiConfigDialog = false },
+                        modifier = Modifier.weight(1f),
+                        containerColor = EmeraldTokens.TagBg,
+                        contentColor = EmeraldTokens.TextSecondary
+                    )
+                    SnapDialogActionButton(
+                        text = "测连通",
+                        onClick = {
+                            val draft = settings.copy(apiBaseUrl = baseUrl, apiKey = apiKey, modelName = modelName)
+                            onSaveSettings(draft)
+                            showAiConfigDialog = false
+                            showTip("正在测试 API 连通性…")
+                            scope.launch {
+                                val res = OpenAiBillClient.testConnection(draft)
+                                showTip(res.fold(onSuccess = { it }, onFailure = { "连接失败：${it.message}" }))
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        containerColor = EmeraldTokens.AccentBlue.copy(alpha = 0.12f),
+                        contentColor = EmeraldTokens.AccentBlue
+                    )
+                    SnapDialogActionButton(
+                        text = "保存",
+                        onClick = {
+                            onSaveSettings(settings.copy(apiBaseUrl = baseUrl, apiKey = apiKey, modelName = modelName))
+                            showTip("AI 配置已保存")
+                            showAiConfigDialog = false
+                        },
+                        modifier = Modifier.weight(1f),
+                        containerColor = EmeraldTokens.CharcoalTop,
+                        contentColor = Color.White,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showAiConfigDialog = false }) { Text("取消", color = EmeraldTokens.TextSecondary) }
             }
         )
     }
@@ -469,11 +487,10 @@ fun SettingsScreen(
     if (showDebugDialog) {
         var simText by remember { mutableStateOf("微信支付：支付成功，向瑞幸咖啡付款 ¥19.90") }
         val diagLogs = remember(showDebugDialog) { PaymentAccessibilityService.getRecentDiagnosticLogs() }
-        AlertDialog(
-            onDismissRequest = { showDebugDialog = false },
-            containerColor = EmeraldTokens.DialogBg,
-            title = { Text("调试与无障碍诊断", color = EmeraldTokens.TextPrimary) },
-            text = {
+        SnapDialog(
+            title = "调试与无障碍诊断",
+            onDismiss = { showDebugDialog = false },
+            content = {
                 Column(
                     modifier = Modifier.imePadding().verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -498,23 +515,43 @@ fun SettingsScreen(
                     )
                 }
             },
-            confirmButton = {
-                Row {
-                    TextButton(onClick = {
-                        showDebugDialog = false
-                        pickTestImageLauncher.launch("image/*")
-                    }) { Text("选图测 OCR", color = EmeraldTokens.AccentBlue) }
-                    TextButton(onClick = {
-                        showDebugDialog = false
-                        scope.launch(Dispatchers.IO) {
-                            val res = BillPipeline.processNotificationText(context, simText, "com.tencent.mm")
-                            withContext(Dispatchers.Main) { showTip("模拟通知：$res") }
-                        }
-                    }) { Text("模拟入账", color = EmeraldTokens.TextPrimary, fontWeight = FontWeight.Bold) }
+            actions = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SnapDialogActionButton(
+                        text = "关闭",
+                        onClick = { showDebugDialog = false },
+                        modifier = Modifier.weight(0.9f),
+                        containerColor = EmeraldTokens.TagBg,
+                        contentColor = EmeraldTokens.TextSecondary
+                    )
+                    SnapDialogActionButton(
+                        text = "测 OCR",
+                        onClick = {
+                            showDebugDialog = false
+                            pickTestImageLauncher.launch("image/*")
+                        },
+                        modifier = Modifier.weight(1f),
+                        containerColor = EmeraldTokens.AccentBlue.copy(alpha = 0.12f),
+                        contentColor = EmeraldTokens.AccentBlue
+                    )
+                    SnapDialogActionButton(
+                        text = "模拟入账",
+                        onClick = {
+                            showDebugDialog = false
+                            scope.launch(Dispatchers.IO) {
+                                val res = BillPipeline.processNotificationText(context, simText, "com.tencent.mm")
+                                withContext(Dispatchers.Main) { showTip("模拟通知：$res") }
+                            }
+                        },
+                        modifier = Modifier.weight(1.1f),
+                        containerColor = EmeraldTokens.CharcoalTop,
+                        contentColor = Color.White,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDebugDialog = false }) { Text("关闭", color = EmeraldTokens.TextSecondary) }
             }
         )
     }

@@ -210,11 +210,12 @@ object LiveScreenBillParser {
                 ?: LocalRegexParser.extractMerchant(cleanedText, sourceApp, fromScreenshot = true)
                 ?: payMethod.ifEmpty { "自动记账" }
         }
-        val merchant = LocalRegexParser.enhancePlatformMerchant(rawMerchant, productSummary)
+        val resolution = LocalRegexParser.resolvePlatformMerchant(rawMerchant, productSummary, cleanedText, sourceApp)
+        val merchant = resolution.merchant
         val summary = when {
             !p2pPeer.isNullOrBlank() -> "微信支付转账"
             isReceivedIncome -> "微信零钱入账"
-            merchant != rawMerchant -> ""
+            resolution.extractedFromProduct -> ""
             !productSummary.isNullOrBlank() -> productSummary
             else -> "支付成功页自动识别"
         }
@@ -234,7 +235,8 @@ object LiveScreenBillParser {
             sourceApp = sourceApp,
             occurredAt = actualOccurredAt,
             rawText = cleanedText,
-            isDraft = false
+            isDraft = false,
+            platformTag = resolution.platform.orEmpty()
         )
     }
 

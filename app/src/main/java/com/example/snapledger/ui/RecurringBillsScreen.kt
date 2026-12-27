@@ -652,56 +652,15 @@ private fun RecurringBillEditorPage(
 
                     // Card 2: Category Grid
                     GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 14.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            for (rowCats in categories.chunked(5)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceEvenly
-                                ) {
-                                    for (cat in rowCats) {
-                                        val selected = category == cat
-                                        val accent = categoryAccentColor(cat)
-                                        Column(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .clickable { category = cat }
-                                                .padding(vertical = 3.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(44.dp)
-                                                    .clip(CircleShape)
-                                                    .then(
-                                                        if (selected) {
-                                                            Modifier
-                                                                .background(accent.copy(alpha = 0.08f))
-                                                                .border(2.dp, accent.copy(alpha = 0.34f), CircleShape)
-                                                        } else Modifier
-                                                    ),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                CategoryIconBadge(category = cat, size = 36.dp)
-                                            }
-                                            Text(
-                                                text = cat,
-                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (selected) accent else EmeraldTokens.TextSecondary
-                                            )
-                                        }
-                                    }
-                                    repeat((5 - rowCats.size).coerceAtLeast(0)) {
-                                        Spacer(Modifier.weight(1f))
-                                    }
-                                }
-                            }
-                        }
+                        CategorySelectorGrid(
+                            categories = categories,
+                            selectedCategory = category,
+                            onSelect = { category = it },
+                            badgeSize = 36.dp,
+                            ringSize = 44.dp,
+                            rowSpacing = 12.dp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 14.dp)
+                        )
                     }
 
                     // Card 3: Budget + Repeat Cycle + Start Date + End Mode
@@ -1028,6 +987,7 @@ private fun RecurringBillEditorPage(
                 }
 
                 // Bottom Save / Delete Bar
+                var showDeleteConfirm by remember { mutableStateOf(false) }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1042,7 +1002,7 @@ private fun RecurringBillEditorPage(
                                 .height(46.dp)
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(EmeraldTokens.DangerCoral.copy(alpha = 0.12f))
-                                .clickable(onClick = onDelete),
+                                .clickable { showDeleteConfirm = true },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -1069,6 +1029,21 @@ private fun RecurringBillEditorPage(
                             color = Color.White
                         )
                     }
+                }
+
+                if (showDeleteConfirm && onDelete != null) {
+                    val label = noteText.trim().ifEmpty { category }
+                    SnapConfirmDialog(
+                        title = "确认删除周期账单",
+                        message = "确定要删除「$label」吗？删除后将不再按周期自动记账。",
+                        confirmText = "删除",
+                        destructive = true,
+                        onDismiss = { showDeleteConfirm = false },
+                        onConfirm = {
+                            showDeleteConfirm = false
+                            onDelete()
+                        }
+                    )
                 }
             }
         }

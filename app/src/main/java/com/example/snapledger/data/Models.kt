@@ -29,6 +29,12 @@ enum class BillSource(val label: String, val richness: Int) {
 }
 
 const val PLATFORM_TAG_NONE = "__NONE__"
+const val FALLBACK_CATEGORY = "其他"
+
+fun isFallbackCategory(category: String): Boolean {
+    val trimmed = category.trim()
+    return trimmed.isEmpty() || trimmed == "其他" || trimmed == "其它"
+}
 
 val ORDER_PLATFORM_OPTIONS = listOf("美团", "淘宝", "京东", "拼多多", "抖音", "饿了么", "天猫")
 
@@ -181,7 +187,7 @@ fun defaultAutoIgnoreKeywords(): List<String> = listOf(
 )
 
 val DEFAULT_CATEGORIES = listOf(
-    "交通", "餐饮", "住房", "购物", "娱乐", "通讯", "医疗", "教育", "投资"
+    "交通", "餐饮", "饮料", "住房", "购物", "娱乐", "通讯", "医疗", "教育", "投资"
 )
 
 val INCOME_CATEGORIES = listOf(

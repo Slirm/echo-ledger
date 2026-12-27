@@ -10,6 +10,17 @@ import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
 
+/**
+ * 本地账单解析引擎（详细规范见项目根目录 BILL_PARSING_RULES.md）。
+ *
+ * 固定识别优先级：
+ * 1. 平台优先识别（美团 / 饿了么 / 淘宝 / 天猫 / 拼多多 / 京东 / 抖音）：
+ *    按「商品说明平台标识 → 收款方/商户全称主体 → 顶部标题 → 来源 App」四重信号判定，
+ *    不因顶部大标题受图标干扰 OCR 误识别（如「美团」识别成「美姜团」）而失效；
+ *    命中平台后，从商品说明仅提取最前面的干净商户/商品名，剥离分店括号与 `-美团App-...` 等平台/单号后缀。
+ * 2. 金额匹配：实付/合计行优先，其次过滤原价/优惠/积分噪声后的显式金额。
+ * 3. 状态与特征校验：校验交易成功/支付成功/账单详情等强特征并过滤自身悬浮弹窗。
+ */
 object LocalRegexParser {
 
     private val billKeywords = listOf(
@@ -79,6 +90,8 @@ object LocalRegexParser {
 
     private val selfBannerStatusMarkers = listOf("已自动记账", "已合并记账", "草稿待精修", "下次同商户自动归类", "已改为「")
     private val selfBannerAmountTailRegex = Regex("""[-+−–—－一]?\s*[¥￥]\s*\d{1,7}(?:,\d{3})*\.\d{2}(?:\s+.*)?$""")
+    private val selfBannerToggleRegex = Regex("""^支出\s+收入$""")
+    private val selfBannerMetaUndoRegex = Regex("""(?:·|・)\s*(?:微信支付|支付宝|云闪付|银行卡|零钱|花呗|.*银行)?.*撤销\s*$|^撤销\s*$""")
 
     private val ignoredHeaderWords = setOf(
         "全部账单", "账单详情", "交易详情", "服务", "支付成功", "付款成功", "交易成功", "退款成功",
@@ -130,16 +143,19 @@ object LocalRegexParser {
         "抖音", "抖音商城", "抖音订单", "支付宝", "支付宝支付", "微信支付"
     )
     private val summaryTrailingOrderCodeRegex = Regex(
-        """\s*[-—–_·|/]?\s*(?:美团外卖|美团闪购|美团优选|美团App|美团APP|美团|饿了么外卖|饿了么|淘宝网|淘宝|天猫|拼多多|京东商城|京东|抖音商城|抖音)?\s*(?:App|APP|外卖|商城|平台|订单|消费|交易)?\s*[-—–_]+\s*[A-Za-z0-9]{8,}.*$"""
+        """\s*[-—–－−_~·|/]?\s*(?:美团外卖|美团闪购|美团优选|美团\s*App|美团|饿了么外卖|饿了么|淘宝网|淘宝|天猫|拼多多|京东商城|京东|抖音商城|抖音)?\s*(?:App|外卖|商城|平台|订单|消费|交易)?\s*[-—–－−_~]+\s*[A-Za-z0-9]{8,}.*$""",
+        RegexOption.IGNORE_CASE
     )
     private val summaryTrailingPlatformRegex = Regex(
-        """\s*[-—–|/·]\s*(?:美团外卖|美团App|美团APP|美团闪购|美团优选|美团订单|美团消费|美团|饿了么外卖|饿了么订单|饿了么|淘宝网|淘宝订单|淘宝|天猫订单|天猫|拼多多订单|拼多多|京东商城|京东订单|京东|抖音商城|抖音订单|抖音|外卖订单|外卖|订单|消费|交易).*$"""
+        """\s*(?:[-—–－−_~|/·]\s*(?:美团外卖|美团\s*App|美团闪购|美团优选|美团订单|美团消费|美团|饿了么外卖|饿了么订单|饿了么|淘宝网|淘宝订单|淘宝|天猫订单|天猫|拼多多订单|拼多多|京东商城|京东订单|京东|抖音商城|抖音订单|抖音|外卖订单|外卖|订单|消费|交易)|(?<=[\s)）])(?:美团\s*App|美团外卖|美团订单|饿了么外卖|饿了么订单)).*$""",
+        RegexOption.IGNORE_CASE
     )
     private val summaryLeadingPlatformRegex = Regex(
-        """^(?:美团外卖|美团App|美团APP|美团闪购|美团优选|美团订单|美团消费|美团|饿了么外卖|饿了么订单|饿了么|淘宝网|淘宝订单|淘宝|天猫订单|天猫|拼多多订单|拼多多|京东商城|京东订单|京东|抖音商城|抖音订单|抖音)\s*[-—–:：|/·]\s*"""
+        """^(?:美团外卖|美团\s*App|美团闪购|美团优选|美团订单|美团消费|美团|饿了么外卖|饿了么订单|饿了么|淘宝网|淘宝订单|淘宝|天猫订单|天猫|拼多多订单|拼多多|京东商城|京东订单|京东|抖音商城|抖音订单|抖音)\s*[-—–－−_~:：|/·]\s*""",
+        RegexOption.IGNORE_CASE
     )
-    private val branchParenthesesRegex = Regex("""\s*[（(][^）)]{1,32}[）)]""")
-    private val unclosedBranchParenthesesRegex = Regex("""\s*[（(][^）)]{1,32}$""")
+    private val branchParenthesesRegex = Regex("""\s*[（(][^）)]{1,40}[）)]""")
+    private val unclosedBranchParenthesesRegex = Regex("""\s*[（(][^）)]{1,40}$""")
     private val trailingItemCountRegex = Regex("""\s*(?:共\s*\d+\s*件|等\s*\d+\s*件(?:商品)?)\s*$""")
     private val transactionIdRegex = Regex("""(?:交易单号|转账单号|商户单号|商家订单号|付款单号|商家单号|订单编号|订单号|交易流水号|流水号)\s*[:：]?\s*([A-Za-z0-9\-]{8,42})""")
 
@@ -173,7 +189,8 @@ object LocalRegexParser {
 
     private val categoryKeywords = listOf(
         "交通" to listOf("交通出行", "滴滴", "高德", "打车", "出行", "地铁", "乘车码", "公交", "铁路", "12306", "停车", "加油", "中石化", "中石油", "充电", "换电", "电桩", "充锋", "高速", "ETC", "航班", "机票", "单车"),
-        "餐饮" to listOf("餐饮美食", "库迪", "瑞幸", "星巴克", "美团外卖", "美团", "饿了么", "麦当劳", "肯德基", "百胜", "牛约堡", "汉堡", "猪脚饭", "肠粉", "麻辣烫", "螺蛳粉", "冒菜", "快餐", "小吃", "霸王茶姬", "喜茶", "蜜雪", "奈雪", "茶百道", "古茗", "奶茶", "咖啡", "饭", "面", "粉", "粥", "餐", "烧烤", "火锅", "食堂", "拉扎斯", "外卖", "烘焙", "饮品"),
+        "饮料" to listOf("饮料", "饮品", "奶茶", "咖啡", "牛奶", "酸奶", "豆浆", "果汁", "椰汁", "茶饮", "luckin", "瑞幸", "库迪", "星巴克", "霸王茶姬", "喜茶", "蜜雪", "奈雪", "茶百道", "古茗", "一点点", "沪上阿姨", "爷爷不泡茶", "书亦", "益禾堂", "茶颜悦色", "茶"),
+        "餐饮" to listOf("餐饮美食", "美团外卖", "美团", "饿了么", "麦当劳", "肯德基", "百胜", "牛约堡", "汉堡", "猪脚饭", "肠粉", "麻辣烫", "螺蛳粉", "冒菜", "快餐", "小吃", "饭", "面", "粉", "粥", "餐", "烧烤", "火锅", "食堂", "拉扎斯", "外卖", "烘焙"),
         "住房" to listOf("住房物业", "房租", "自如", "链家", "贝壳", "酒店", "民宿", "亚朵", "全季", "华住", "物业", "水电", "电费", "水费", "燃气", "供暖"),
         "购物" to listOf("日用百货", "服饰装扮", "数码电器", "天猫", "淘宝", "京东", "拼多多", "抖音电商", "抖音", "唯品会", "得物", "小米商城", "旗舰店", "专卖店", "针织帽", "披肩", "镜头膜", "Apple", "优衣库", "山姆", "盒马", "沃尔玛", "超市", "便利店", "罗森", "全家", "屈臣氏"),
         "娱乐" to listOf("休闲娱乐", "文化休闲", "电影", "猫眼", "淘票票", "网易云", "QQ音乐", "腾讯视频", "爱奇艺", "B站", "哔哩哔哩", "Steam", "游戏", "KTV", "健身", "演出", "门票"),
@@ -196,10 +213,14 @@ object LocalRegexParser {
     }
 
     fun stripSelfBannerLines(text: String): String {
-        if (selfBannerStatusMarkers.none { text.contains(it) } &&
-            !text.contains("换分类") &&
-            !text.contains("改分类")
-        ) {
+        val hasLegacyMarker = selfBannerStatusMarkers.any { text.contains(it) } ||
+            text.contains("换分类") ||
+            text.contains("改分类")
+        val hasModernMarker = text.contains("撤销") && (
+            text.contains("支出") && text.contains("收入") ||
+                text.contains("·") || text.contains("・")
+            )
+        if (!hasLegacyMarker && !hasModernMarker) {
             return text
         }
         val rawLines = text.lines()
@@ -223,6 +244,28 @@ object LocalRegexParser {
             }
             if (isAction) {
                 dropIndices.add(i)
+            }
+            // Match redesigned frosted banner: [支出 收入] + [merchant -¥X.XX] + [category · payMethod 撤销]
+            if (selfBannerMetaUndoRegex.containsMatchIn(line)) {
+                val prevIdx = (i - 1 downTo (i - 2).coerceAtLeast(0))
+                    .firstOrNull { rawLines[it].trim().isNotEmpty() }
+                val prevLine = prevIdx?.let { rawLines[it].trim() }.orEmpty()
+                if (prevIdx != null && selfBannerAmountTailRegex.containsMatchIn(prevLine)) {
+                    dropIndices.add(i)
+                    dropIndices.add(prevIdx)
+                    // Also drop the "支出 收入" toggle row immediately above the amount row
+                    val toggleIdx = (prevIdx - 1 downTo (prevIdx - 2).coerceAtLeast(0))
+                        .firstOrNull { rawLines[it].trim().isNotEmpty() }
+                    if (toggleIdx != null) {
+                        val tLine = rawLines[toggleIdx].trim()
+                        if (selfBannerToggleRegex.matches(tLine)) {
+                            dropIndices.add(toggleIdx)
+                        } else if (tLine == "收入" && toggleIdx - 1 >= 0 && rawLines[toggleIdx - 1].trim() == "支出") {
+                            dropIndices.add(toggleIdx)
+                            dropIndices.add(toggleIdx - 1)
+                        }
+                    }
+                }
             }
         }
         if (dropIndices.isEmpty()) return text
@@ -351,11 +394,20 @@ object LocalRegexParser {
         val rawMerchant = platformInfo?.title
             ?: extractMerchant(cleanedText, sourceApp, fromScreenshot = source != BillSource.NOTIFICATION)
             ?: "待 AI 精修"
-        val merchant = if (platformInfo == null) {
-            enhancePlatformMerchant(rawMerchant, productSummary)
-        } else rawMerchant
+        val resolution = if (platformInfo == null) {
+            resolvePlatformMerchant(rawMerchant, productSummary, cleanedText, sourceApp)
+        } else {
+            PlatformMerchantResolution(
+                platform = normalizePlatformName(platformInfo.title),
+                merchant = rawMerchant,
+                extractedFromProduct = false
+            )
+        }
+        val merchant = resolution.merchant
         val cleanedSummary = when {
-            merchant != rawMerchant -> ""
+            resolution.extractedFromProduct -> ""
+            resolution.platform != null && productSummary != null &&
+                matchPlatformProductHint(productSummary) != null -> ""
             productSummary != null -> productSummary
             platformInfo != null -> "${platformInfo.title}截图识别"
             else -> "离线草稿（联网后自动精修）"
@@ -376,7 +428,8 @@ object LocalRegexParser {
             sourceApp = sourceApp,
             occurredAt = actualOccurredAt,
             rawText = cleanedText,
-            isDraft = true
+            isDraft = true,
+            platformTag = resolution.platform.orEmpty()
         )
     }
 
@@ -563,10 +616,54 @@ object LocalRegexParser {
         return text
     }
 
-    internal fun enhancePlatformMerchant(merchant: String, productSummary: String?): String {
-        val platform = normalizePlatformName(merchant) ?: return merchant
-        val store = productSummary?.let { extractStoreNameFromProductSummary(it, platform) } ?: return merchant
-        return store
+    internal data class PlatformMerchantResolution(
+        val platform: String?,
+        val merchant: String,
+        val extractedFromProduct: Boolean
+    )
+
+    private fun detectPlatformFromSourceApp(sourceApp: String): String? = when {
+        sourceApp.contains("meituan", ignoreCase = true) -> "美团"
+        sourceApp == "me.ele" -> "饿了么"
+        sourceApp == "com.taobao.taobao" -> "淘宝"
+        sourceApp == "com.tmall.wireless" -> "天猫"
+        sourceApp == "com.xunmeng.pinduoduo" -> "拼多多"
+        sourceApp == "com.jingdong.app.mall" -> "京东"
+        sourceApp.startsWith("com.ss.android.ugc.") -> "抖音"
+        else -> null
+    }
+
+    private fun isGarbledPlatformName(rawMerchant: String, platform: String): Boolean {
+        val clean = stripTrailingAmountFromMerchant(rawMerchant)
+        if (clean.isEmpty()) return true
+        if (normalizePlatformName(clean) == platform || isGenericPaymentTitle(clean)) return true
+        if (clean.length in 2..4 && platform.length >= 2) {
+            if (clean.first() == platform.first() && clean.last() == platform.last()) return true
+            val overlap = platform.count { it in clean }
+            if (overlap >= 2 && clean.length <= platform.length + 1) return true
+        }
+        return false
+    }
+
+    internal fun resolvePlatformMerchant(
+        rawMerchant: String,
+        productSummary: String?,
+        cleanedText: String,
+        sourceApp: String = ""
+    ): PlatformMerchantResolution {
+        val fullMerchant = fullMerchantRegex.find(cleanedText)?.groupValues?.getOrNull(1)?.trim()
+        val platform = productSummary?.let { matchPlatformProductHint(it) }
+            ?: fullMerchant?.let { matchPlatformCompanyName(it) }
+            ?: normalizePlatformName(rawMerchant)
+            ?: detectPlatformFromSourceApp(sourceApp)
+            ?: return PlatformMerchantResolution(platform = null, merchant = rawMerchant, extractedFromProduct = false)
+
+        val store = productSummary?.let { extractStoreNameFromProductSummary(it, platform) }
+        if (store != null) {
+            return PlatformMerchantResolution(platform = platform, merchant = store, extractedFromProduct = true)
+        }
+        val healedMerchant = if (isGarbledPlatformName(rawMerchant, platform)) platform else rawMerchant
+        return PlatformMerchantResolution(platform = platform, merchant = healedMerchant, extractedFromProduct = false)
     }
 
     fun stripLeadingPlatformPrefix(merchant: String): String {
@@ -603,16 +700,7 @@ object LocalRegexParser {
             normalizePlatformName(trimmedMerchant.substring(0, sepIdx))?.let { return it }
         }
         normalizePlatformName(trimmedMerchant)?.let { return it }
-
-        when {
-            sourceApp.contains("meituan", ignoreCase = true) -> return "美团"
-            sourceApp == "me.ele" -> return "饿了么"
-            sourceApp == "com.taobao.taobao" -> return "淘宝"
-            sourceApp == "com.tmall.wireless" -> return "天猫"
-            sourceApp == "com.xunmeng.pinduoduo" -> return "拼多多"
-            sourceApp == "com.jingdong.app.mall" -> return "京东"
-            sourceApp.startsWith("com.ss.android.ugc.") -> return "抖音"
-        }
+        detectPlatformFromSourceApp(sourceApp)?.let { return it }
 
         val cleanedRaw = if (rawText.isNotBlank()) stripSelfBannerLines(rawText) else ""
         if (cleanedRaw.isNotBlank()) {
@@ -649,16 +737,18 @@ object LocalRegexParser {
         else -> null
     }
 
-    private fun matchPlatformProductHint(productSummary: String): String? = when {
-        listOf("-美团", "美团App", "美团APP", "美团外卖", "美团闪购", "美团优选", "美团订单").any { productSummary.contains(it, ignoreCase = true) } -> "美团"
-        listOf("饿了么-", "-饿了么", "饿了么外卖", "饿了么订单").any { productSummary.contains(it, ignoreCase = true) } -> "饿了么"
-        listOf("-天猫", "天猫订单", "天猫超市").any { productSummary.contains(it, ignoreCase = true) } -> "天猫"
-        listOf("-淘宝", "淘宝网", "淘宝订单").any { productSummary.contains(it, ignoreCase = true) } -> "淘宝"
-        listOf("-拼多多", "拼多多订单").any { productSummary.contains(it, ignoreCase = true) } -> "拼多多"
-        listOf("-京东", "京东商城", "京东订单").any { productSummary.contains(it, ignoreCase = true) } -> "京东"
-        listOf("-抖音", "抖音商城", "抖音订单").any { productSummary.contains(it, ignoreCase = true) } -> "抖音"
-        else -> null
-    }
+    private val platformProductHintRules: List<Pair<String, Regex>> = listOf(
+        "美团" to Regex("""(?:[-—–－−_~|/·一]\s*美团|美团\s*(?:App|外卖|闪购|优选|订单|团购|买菜|消费))""", RegexOption.IGNORE_CASE),
+        "饿了么" to Regex("""(?:饿了么\s*[-—–－−_~|/·]|[-—–－−_~|/·]\s*饿了么|饿了么\s*(?:外卖|订单))""", RegexOption.IGNORE_CASE),
+        "天猫" to Regex("""(?:[-—–－−_~|/·]\s*天猫|天猫\s*(?:订单|超市))""", RegexOption.IGNORE_CASE),
+        "淘宝" to Regex("""(?:[-—–－−_~|/·]\s*淘宝|淘宝\s*(?:网|订单))""", RegexOption.IGNORE_CASE),
+        "拼多多" to Regex("""(?:[-—–－−_~|/·]\s*拼多多|拼多多\s*订单)""", RegexOption.IGNORE_CASE),
+        "京东" to Regex("""(?:[-—–－−_~|/·]\s*京东|京东\s*(?:商城|订单|到家))""", RegexOption.IGNORE_CASE),
+        "抖音" to Regex("""(?:[-—–－−_~|/·]\s*抖音|抖音\s*(?:商城|订单|团购))""", RegexOption.IGNORE_CASE)
+    )
+
+    internal fun matchPlatformProductHint(productSummary: String): String? =
+        platformProductHintRules.firstOrNull { (_, regex) -> regex.containsMatchIn(productSummary) }?.first
 
     fun extractOccurredAtMillis(
         text: String,

@@ -26,13 +26,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -80,6 +78,8 @@ import com.example.snapledger.ui.EmeraldTokens
 import com.example.snapledger.ui.RecordBillScreen
 import com.example.snapledger.ui.RecurringBillsScreen
 import com.example.snapledger.ui.SettingsScreen
+import com.example.snapledger.ui.SnapDialog
+import com.example.snapledger.ui.SnapDialogActionButton
 import com.example.snapledger.ui.StatsScreen
 import com.example.snapledger.ui.theme.SnapLedgerTheme
 import java.time.YearMonth
@@ -286,11 +286,10 @@ class MainActivity : ComponentActivity() {
 
                 if (showBudgetDialog) {
                     var budgetInput by remember { mutableStateOf(formatCentPlain(settings.monthlyBudgetCent)) }
-                    AlertDialog(
-                        onDismissRequest = { showBudgetDialog = false },
-                        containerColor = EmeraldTokens.DialogBg,
-                        title = { Text("设置月度总预算", color = EmeraldTokens.TextPrimary) },
-                        text = {
+                    SnapDialog(
+                        title = "设置月度总预算",
+                        onDismiss = { showBudgetDialog = false },
+                        content = {
                             OutlinedTextField(
                                 value = budgetInput,
                                 onValueChange = { budgetInput = it },
@@ -300,18 +299,32 @@ class MainActivity : ComponentActivity() {
                                 modifier = Modifier.fillMaxWidth().imePadding()
                             )
                         },
-                        confirmButton = {
-                            TextButton(onClick = {
-                                val cent = LocalRegexParser.yuanStringToCent(budgetInput)
-                                if (cent != null && cent >= 0L) {
-                                    SnapLedgerApp.settings.save(settings.copy(monthlyBudgetCent = cent))
-                                }
-                                showBudgetDialog = false
-                            }) { Text("保存", color = EmeraldTokens.Emerald, fontWeight = FontWeight.Bold) }
-                        },
-                        dismissButton = {
-                            TextButton(onClick = { showBudgetDialog = false }) {
-                                Text("取消", color = EmeraldTokens.TextSecondary)
+                        actions = {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                SnapDialogActionButton(
+                                    text = "取消",
+                                    onClick = { showBudgetDialog = false },
+                                    modifier = Modifier.weight(1f),
+                                    containerColor = EmeraldTokens.TagBg,
+                                    contentColor = EmeraldTokens.TextSecondary
+                                )
+                                SnapDialogActionButton(
+                                    text = "保存",
+                                    onClick = {
+                                        val cent = LocalRegexParser.yuanStringToCent(budgetInput)
+                                        if (cent != null && cent >= 0L) {
+                                            SnapLedgerApp.settings.save(settings.copy(monthlyBudgetCent = cent))
+                                        }
+                                        showBudgetDialog = false
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    containerColor = EmeraldTokens.CharcoalTop,
+                                    contentColor = Color.White,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     )
