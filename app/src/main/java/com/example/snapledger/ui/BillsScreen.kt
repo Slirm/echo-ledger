@@ -7,6 +7,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.spring
@@ -17,6 +18,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -67,8 +69,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -90,8 +101,10 @@ import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillType
 import com.example.snapledger.data.formatCent
 import com.example.snapledger.domain.BillListRow
+import com.example.snapledger.domain.HomeExpenseSeries
 import com.example.snapledger.domain.LocalRegexParser
 import com.example.snapledger.domain.buildBillTimelineRows
+import com.example.snapledger.domain.computeHomeExpenseSeries
 import com.example.snapledger.domain.computeHomeMonthRange
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -293,28 +306,21 @@ private fun MonthBillsPage(
     }
     val monthBalanceCent = incomeCent - netExpenseCent
 
-    val budgetStats = remember(monthBills, month, isCurrentMonth, monthlyBudgetCent, today) {
-        if (!isCurrentMonth) return@remember null
+    val budgetRemainCent = remember(monthBills, isCurrentMonth, monthlyBudgetCent) {
+        if (!isCurrentMonth || monthlyBudgetCent <= 0L) return@remember null
         val bExp = monthBills.filter { it.includeInBudget && it.type == BillType.EXPENSE }.sumOf { it.amountCent }
         val bRef = monthBills.filter { it.includeInBudget && it.type == BillType.REFUND }.sumOf { it.amountCent }
-        val budgetNetExpenseCent = (bExp - bRef).coerceAtLeast(0L)
-        val monthBudgetRemainCent = monthlyBudgetCent - budgetNetExpenseCent
+        monthlyBudgetCent - (bExp - bRef).coerceAtLeast(0L)
+    }
 
-        val todayBills = monthBills.filter {
-            Instant.ofEpochMilli(it.occurredAt).atZone(zone).toLocalDate() == today
-        }
-        val todayExp = todayBills.filter { it.includeInBudget && it.type == BillType.EXPENSE }.sumOf { it.amountCent }
-        val todayRef = todayBills.filter { it.includeInBudget && it.type == BillType.REFUND }.sumOf { it.amountCent }
-        val todayNet = (todayExp - todayRef).coerceAtLeast(0L)
-
-        val daysInMonth = month.lengthOfMonth()
-        val remainingDaysInclToday = (daysInMonth - today.dayOfMonth + 1).coerceAtLeast(1)
-        val spentBeforeToday = (budgetNetExpenseCent - todayNet).coerceAtLeast(0L)
-        val dailyQuota = if (monthlyBudgetCent > 0L) {
-            ((monthlyBudgetCent - spentBeforeToday) / remainingDaysInclToday).coerceAtLeast(0L)
-        } else 0L
-        val todayRemain = dailyQuota - todayNet
-        Triple(monthBudgetRemainCent, dailyQuota, todayRemain)
+    val expenseSeries = remember(monthBills, month, today, zone, monthlyBudgetCent) {
+        computeHomeExpenseSeries(
+            monthBills = monthBills,
+            month = month,
+            today = today,
+            zone = zone,
+            monthlyBudgetCent = monthlyBudgetCent
+        )
     }
 
     val rows = remember(monthBills, zone) {
@@ -330,7 +336,24 @@ private fun MonthBillsPage(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .drawBehind {
+                val skyBottom = (size.height * 0.44f).coerceAtLeast(360.dp.toPx())
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0.0f to Color(0xFFE1EEF9),
+                            0.52f to Color(0xFFEEF4FB),
+                            1.0f to EmeraldTokens.CanvasBg
+                        ),
+                        startY = 0f,
+                        endY = skyBottom
+                    )
+                )
+            }
+    ) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
@@ -357,7 +380,7 @@ private fun MonthBillsPage(
                             fontFeatureSettings = "tnum"
                         ),
                         fontWeight = FontWeight.Bold,
-                        color = EmeraldTokens.TextPrimary
+                        color = EmeraldTokens.CharcoalTop
                     )
 
                     Row(
@@ -381,7 +404,7 @@ private fun MonthBillsPage(
                                     text = "回本月",
                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
                                     fontWeight = FontWeight.SemiBold,
-                                    color = EmeraldTokens.TextPrimary
+                                    color = EmeraldTokens.CharcoalTop
                                 )
                             }
                         }
@@ -419,7 +442,7 @@ private fun MonthBillsPage(
                                     Icon(
                                         imageVector = AppIcons.Search,
                                         contentDescription = "搜索账单",
-                                        tint = EmeraldTokens.TextPrimary,
+                                        tint = EmeraldTokens.CharcoalTop,
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
@@ -430,31 +453,22 @@ private fun MonthBillsPage(
                 Spacer(Modifier.height(10.dp))
             }
 
-            item(key = "hero_charcoal", contentType = "hero") {
-                CharcoalHeroCard(
+            item(key = "hero_overview", contentType = "hero") {
+                HomeExpenseHero(
                     monthPrefix = monthPrefix,
                     isCurrentMonth = isCurrentMonth,
+                    isActivePage = isActivePage,
                     expenseCount = expenseCount,
                     netExpenseCent = netExpenseCent,
                     incomeCent = incomeCent,
                     balanceCent = monthBalanceCent,
                     monthlyBudgetCent = monthlyBudgetCent,
-                    pendingCount = if (isCurrentMonth) pendingCount else 0
+                    budgetRemainCent = budgetRemainCent,
+                    series = expenseSeries,
+                    pendingCount = if (isCurrentMonth) pendingCount else 0,
+                    onClickBudget = onClickBudget
                 )
-                Spacer(Modifier.height(if (isCurrentMonth) 12.dp else 6.dp))
-            }
-
-            if (isCurrentMonth && budgetStats != null) {
-                item(key = "budget_dual", contentType = "budget_dual") {
-                    DualWhiteBudgetCards(
-                        monthlyBudgetCent = monthlyBudgetCent,
-                        monthBudgetRemainCent = budgetStats.first,
-                        dailyQuotaCent = budgetStats.second,
-                        todayBudgetRemainCent = budgetStats.third,
-                        onClickBudget = onClickBudget
-                    )
-                    Spacer(Modifier.height(8.dp))
-                }
+                Spacer(Modifier.height(10.dp))
             }
 
             if (isCurrentMonth && !hasAccessibility) {
@@ -565,199 +579,296 @@ private fun MonthBillsPage(
 }
 
 @Composable
-private fun CharcoalHeroCard(
+private fun HomeExpenseHero(
     monthPrefix: String,
     isCurrentMonth: Boolean,
+    isActivePage: Boolean,
     expenseCount: Int,
     netExpenseCent: Long,
     incomeCent: Long,
     balanceCent: Long,
     monthlyBudgetCent: Long,
-    pendingCount: Int
+    budgetRemainCent: Long?,
+    series: HomeExpenseSeries,
+    pendingCount: Int,
+    onClickBudget: () -> Unit
 ) {
-    val usedRatio = if (monthlyBudgetCent > 0L) {
-        (netExpenseCent.toFloat() / monthlyBudgetCent.toFloat()).coerceIn(0f, 1f)
-    } else 0f
-
-    GlassCard(
-        modifier = Modifier.fillMaxWidth(),
-        hero = true,
-        cornerRadius = 22.dp
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp, vertical = 4.dp)
     ) {
-        Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "${monthPrefix}支出",
+                style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
+                color = EmeraldTokens.CharcoalTop
+            )
+
+            when {
+                pendingCount > 0 -> Text(
+                    text = "待精析 $pendingCount 笔",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = EmeraldTokens.WarningAmber
+                )
+                !isCurrentMonth -> Text(
+                    text = "共 $expenseCount 笔",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = EmeraldTokens.TextMuted
+                )
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
+        TabularAmountText(
+            text = "¥${formatCent(netExpenseCent)}",
+            style = MaterialTheme.typography.headlineLarge.copy(
+                fontSize = 36.sp,
+                letterSpacing = (-0.5).sp
+            ),
+            color = EmeraldTokens.CharcoalTop,
+            fontWeight = FontWeight.ExtraBold
+        )
+
+        Spacer(Modifier.height(6.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            TabularAmountText(
+                text = "收入 ¥${formatCent(incomeCent)}",
+                style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
+                color = EmeraldTokens.Emerald,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "·",
+                style = MaterialTheme.typography.labelMedium,
+                color = EmeraldTokens.TextMuted
+            )
+            TabularAmountText(
+                text = "结余 ${if (balanceCent < 0) "-" else ""}¥${formatCent(kotlin.math.abs(balanceCent))}",
+                style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
+                color = if (balanceCent >= 0) EmeraldTokens.TextSecondary else EmeraldTokens.DangerCoral,
+                fontWeight = FontWeight.Medium
+            )
+        }
+
+        Spacer(Modifier.height(18.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = if (isCurrentMonth) {
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onClickBudget)
+                        .padding(horizontal = 2.dp, vertical = 2.dp)
+                } else Modifier
             ) {
                 Text(
-                    text = "${monthPrefix}支出",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = EmeraldTokens.OnHeroSecondary
+                    text = if (isCurrentMonth) "本月剩余" else "${monthPrefix}累计",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                    color = EmeraldTokens.TextMuted
                 )
 
-                when {
-                    pendingCount > 0 -> Text(
-                        text = "待精析 $pendingCount 笔",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = EmeraldTokens.WarningAmber
-                    )
-                    isCurrentMonth -> TickPaceBar(progress = usedRatio)
-                    else -> Text(
-                        text = "共 $expenseCount 笔",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = EmeraldTokens.OnHeroSecondary
+                if (isCurrentMonth && budgetRemainCent != null && monthlyBudgetCent > 0L) {
+                    val remainRatio = (budgetRemainCent.toFloat() / monthlyBudgetCent.toFloat()).coerceIn(0f, 1f)
+                    val statusColor = when {
+                        budgetRemainCent < 0L -> EmeraldTokens.DangerCoral
+                        remainRatio < 0.25f -> EmeraldTokens.WarningAmber
+                        else -> EmeraldTokens.Emerald
+                    }
+                    TabularAmountText(
+                        text = "${if (budgetRemainCent < 0L) "-" else ""}¥${formatCent(kotlin.math.abs(budgetRemainCent))}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                        color = statusColor,
+                        fontWeight = FontWeight.Medium
                     )
                 }
             }
 
-            Spacer(Modifier.height(4.dp))
-            TabularAmountText(
-                text = "¥${formatCent(netExpenseCent)}",
-                style = MaterialTheme.typography.headlineLarge.copy(fontSize = 31.sp),
-                color = EmeraldTokens.OnHeroPrimary,
-                fontWeight = FontWeight.ExtraBold
-            )
-
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(24.dp)
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "${monthPrefix}收入",
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                        color = EmeraldTokens.OnHeroSecondary
-                    )
-                    Spacer(Modifier.height(1.dp))
-                    TabularAmountText(
-                        text = "¥${formatCent(incomeCent)}",
-                        style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp),
-                        color = EmeraldTokens.Mint,
-                        fontWeight = FontWeight.Bold
-                    )
+            if (isCurrentMonth) {
+                val budgetText = if (series.dailyBudgetCent > 0L) {
+                    "日均预算 ¥${formatCent(series.dailyBudgetCent)}"
+                } else {
+                    "设置月预算"
                 }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "${monthPrefix}结余",
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                        color = EmeraldTokens.OnHeroSecondary
-                    )
-                    Spacer(Modifier.height(1.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onClickBudget)
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                ) {
                     TabularAmountText(
-                        text = "${if (balanceCent < 0) "-" else ""}¥${formatCent(kotlin.math.abs(balanceCent))}",
-                        style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp),
-                        color = if (balanceCent >= 0) EmeraldTokens.OnHeroPrimary else Color(0xFFFCA5A5),
-                        fontWeight = FontWeight.Bold
+                        text = budgetText,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                        color = EmeraldTokens.TextSecondary,
+                        fontWeight = FontWeight.Medium
                     )
                 }
             }
         }
+
+        Spacer(Modifier.height(8.dp))
+        CumulativeExpenseSparkline(
+            series = series,
+            isActivePage = isActivePage,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(104.dp)
+        )
     }
 }
 
 @Composable
-private fun DualWhiteBudgetCards(
-    monthlyBudgetCent: Long,
-    monthBudgetRemainCent: Long,
-    dailyQuotaCent: Long,
-    todayBudgetRemainCent: Long,
-    onClickBudget: () -> Unit
+private fun CumulativeExpenseSparkline(
+    series: HomeExpenseSeries,
+    isActivePage: Boolean,
+    modifier: Modifier = Modifier
 ) {
-    val monthRatio = if (monthlyBudgetCent > 0L) {
-        (monthBudgetRemainCent.toFloat() / monthlyBudgetCent.toFloat()).coerceIn(0f, 1f)
-    } else 0f
-    val todayRatio = if (dailyQuotaCent > 0L) {
-        (todayBudgetRemainCent.toFloat() / dailyQuotaCent.toFloat()).coerceIn(0f, 1f)
-    } else 0f
+    val drawProgress = remember { Animatable(0f) }
+    val textMeasurer = rememberTextMeasurer()
 
-    val statusText = when {
-        monthBudgetRemainCent < 0L -> "超支"
-        monthRatio < 0.25f -> "偏紧"
-        else -> "充足"
-    }
-    val statusColor = when {
-        monthBudgetRemainCent < 0L -> EmeraldTokens.DangerCoral
-        monthRatio < 0.25f -> EmeraldTokens.WarningAmber
-        else -> EmeraldTokens.Emerald
+    // Replays left-to-right on launch, tab return (re-composition), and month swipe settle.
+    // Does not hook ON_RESUME so unlocking or returning from background won't re-flash.
+    LaunchedEffect(isActivePage) {
+        if (isActivePage) {
+            drawProgress.snapTo(0f)
+            drawProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 750, easing = FastOutSlowInEasing)
+            )
+        } else {
+            drawProgress.snapTo(0f)
+        }
     }
 
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        GlassCard(
-            modifier = Modifier.weight(1f),
-            cornerRadius = 18.dp,
-            onClick = onClickBudget
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "本月预算剩余",
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                        color = EmeraldTokens.TextSecondary
+    val labelStyle = remember {
+        TextStyle(
+            fontSize = 10.5.sp,
+            color = EmeraldTokens.TextMuted,
+            fontFeatureSettings = "tnum"
+        )
+    }
+    val lineColor = EmeraldTokens.AccentBlue
+    val values = series.cumulativeDailyCent
+    val totalDays = series.totalDaysInMonth.coerceAtLeast(2)
+    val lastDay = series.lastActiveDay.coerceIn(1, totalDays)
+
+    val majorDays = remember(totalDays) {
+        listOf(1, 10, 20, totalDays)
+    }
+
+    Canvas(modifier = modifier) {
+        val padX = 4.dp.toPx()
+        val chartW = (size.width - padX * 2f).coerceAtLeast(1f)
+        val topPad = 6.dp.toPx()
+        val axisBottomPad = 24.dp.toPx()
+        val baselineY = (size.height - axisBottomPad).coerceAtLeast(topPad + 1f)
+        val plotH = (baselineY - topPad).coerceAtLeast(1f)
+        val dayDenom = (totalDays - 1).toFloat()
+
+        fun xForDay(day: Int): Float =
+            padX + ((day - 1).coerceIn(0, totalDays - 1) / dayDenom) * chartW
+
+        val baselineColor = Color(0x1C181B22)
+        val minorTickColor = Color(0x14181B22)
+        val majorTickColor = Color(0x30181B22)
+
+        // Full-month ruler baseline and sparse major ticks (1日 / 10日 / 20日 / 月底).
+        drawLine(
+            color = baselineColor,
+            start = Offset(padX, baselineY),
+            end = Offset(padX + chartW, baselineY),
+            strokeWidth = 0.8.dp.toPx()
+        )
+        val minorTickH = 3.dp.toPx()
+        val majorTickH = 5.5.dp.toPx()
+        for (d in 1..totalDays) {
+            val x = xForDay(d)
+            val isMajor = d in majorDays
+            drawLine(
+                color = if (isMajor) majorTickColor else minorTickColor,
+                start = Offset(x, baselineY - if (isMajor) majorTickH else minorTickH),
+                end = Offset(x, baselineY),
+                strokeWidth = 0.8.dp.toPx()
+            )
+        }
+
+        val maxVal = (values.maxOrNull() ?: 0L).coerceAtLeast(1L)
+        val headroomMax = maxVal.toFloat() * 1.12f
+        val linePath = Path()
+        val fillPath = Path()
+
+        fun yForValue(v: Long): Float =
+            (baselineY - (v.toFloat() / headroomMax) * plotH).coerceIn(topPad, baselineY)
+
+        val firstY = yForValue(values.firstOrNull() ?: 0L)
+        linePath.moveTo(xForDay(1), firstY)
+        fillPath.moveTo(xForDay(1), baselineY)
+        fillPath.lineTo(xForDay(1), firstY)
+
+        for (idx in 1 until values.size) {
+            val day = idx + 1
+            val x = xForDay(day)
+            val y = yForValue(values[idx])
+            linePath.lineTo(x, y)
+            fillPath.lineTo(x, y)
+        }
+        val endX = xForDay(lastDay)
+        fillPath.lineTo(endX, baselineY)
+        fillPath.close()
+
+        val progress = drawProgress.value
+        if (progress > 0f && lastDay >= 1) {
+            val clipRight = if (lastDay == 1) {
+                padX + 2.dp.toPx() * progress
+            } else {
+                padX + (endX - padX) * progress
+            }
+            clipRect(left = 0f, top = 0f, right = clipRight, bottom = baselineY + 2.dp.toPx()) {
+                drawPath(
+                    path = fillPath,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            lineColor.copy(alpha = 0.22f),
+                            lineColor.copy(alpha = 0.0f)
+                        ),
+                        startY = topPad,
+                        endY = baselineY
                     )
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(statusColor.copy(alpha = 0.12f))
-                            .padding(horizontal = 6.dp, vertical = 1.dp)
-                    ) {
-                        Text(
-                            text = statusText,
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                            color = statusColor,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-                TabularAmountText(
-                    text = "${if (monthBudgetRemainCent < 0) "-" else ""}¥${formatCent(kotlin.math.abs(monthBudgetRemainCent))}",
-                    style = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp),
-                    color = if (monthBudgetRemainCent >= 0) EmeraldTokens.TextPrimary else EmeraldTokens.DangerCoral,
-                    fontWeight = FontWeight.Bold
                 )
-                Spacer(Modifier.height(8.dp))
-                GlassProgressBar(
-                    progress = monthRatio,
-                    color = if (monthBudgetRemainCent >= 0) EmeraldTokens.AccentBlue else EmeraldTokens.DangerCoral,
-                    height = 4.dp
+                drawPath(
+                    path = linePath,
+                    color = lineColor,
+                    style = Stroke(
+                        width = 2.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
                 )
             }
         }
 
-        GlassCard(
-            modifier = Modifier.weight(1f),
-            cornerRadius = 18.dp,
-            onClick = onClickBudget
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                Text(
-                    text = "今日预算剩余",
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                    color = EmeraldTokens.TextSecondary
-                )
-                Spacer(Modifier.height(6.dp))
-                TabularAmountText(
-                    text = "${if (todayBudgetRemainCent < 0) "-" else ""}¥${formatCent(kotlin.math.abs(todayBudgetRemainCent))}",
-                    style = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp),
-                    color = if (todayBudgetRemainCent >= 0) EmeraldTokens.TextPrimary else EmeraldTokens.DangerCoral,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(Modifier.height(8.dp))
-                GlassProgressBar(
-                    progress = todayRatio,
-                    color = if (todayBudgetRemainCent >= 0) EmeraldTokens.AccentBlue else EmeraldTokens.DangerCoral,
-                    height = 4.dp
-                )
+        val labelTopY = baselineY + 7.dp.toPx()
+        for (d in majorDays) {
+            val measured = textMeasurer.measure("${d}日", style = labelStyle)
+            val tickX = xForDay(d)
+            val drawX = when (d) {
+                1 -> padX
+                totalDays -> (padX + chartW - measured.size.width).coerceAtLeast(padX)
+                else -> (tickX - measured.size.width / 2f).coerceIn(padX, size.width - padX - measured.size.width)
             }
+            drawText(measured, topLeft = Offset(drawX, labelTopY))
         }
     }
 }

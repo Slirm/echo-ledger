@@ -29,6 +29,7 @@ import com.example.snapledger.domain.LiveScreenBillParser
 import com.example.snapledger.domain.LocalRegexParser
 import com.example.snapledger.domain.RecurringBillRunner
 import com.example.snapledger.domain.buildBillTimelineRows
+import com.example.snapledger.domain.computeHomeExpenseSeries
 import com.example.snapledger.domain.computeHomeMonthRange
 import com.example.snapledger.domain.computePeriodExpenseSummary
 import com.example.snapledger.ui.computeDonutVisualSweeps
@@ -2064,5 +2065,46 @@ class LedgerCoreTest {
         val shotB = shotA + 1_800L
         BillPipeline.markInstantScreenshotStarted(shotB)
         assertFalse(BillPipeline.wasInstantScreenshotAlreadyHandled(shotB / 1000L))
+    }
+
+    @Test
+    fun homeExpenseSeriesAccumulatesUpToTodayAndComputesFixedDailyBudget() {
+        val zone = java.time.ZoneId.of("Asia/Shanghai")
+        fun ms(month: Int, day: Int) =
+            java.time.LocalDate.of(2026, month, day).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+
+        val decBills = listOf(
+            Bill(id = 1L, type = BillType.EXPENSE, amountCent = 10_000L, merchant = "午餐", occurredAt = ms(12, 1)),
+            Bill(id = 2L, type = BillType.REFUND, amountCent = 15_000L, merchant = "退款", occurredAt = ms(12, 2)),
+            Bill(id = 3L, type = BillType.EXPENSE, amountCent = 20_000L, merchant = "购物", occurredAt = ms(12, 3)),
+            Bill(id = 4L, type = BillType.INCOME, amountCent = 500_000L, merchant = "工资", occurredAt = ms(12, 4))
+        )
+        val decSeries = computeHomeExpenseSeries(
+            monthBills = decBills,
+            month = java.time.YearMonth.of(2026, 12),
+            today = java.time.LocalDate.of(2026, 12, 5),
+            zone = zone,
+            monthlyBudgetCent = 310_000L
+        )
+        assertEquals(31, decSeries.totalDaysInMonth)
+        assertEquals(5, decSeries.lastActiveDay)
+        // Day 2 refund clamps display to 0, while final net equals total expense - refund (15_000L)
+        assertEquals(listOf(10_000L, 0L, 15_000L, 15_000L, 15_000L), decSeries.cumulativeDailyCent)
+        assertEquals(10_000L, decSeries.dailyBudgetCent)
+
+        val novSeries = computeHomeExpenseSeries(
+            monthBills = listOf(
+                Bill(id = 5L, type = BillType.EXPENSE, amountCent = 5_000L, merchant = "地铁", occurredAt = ms(11, 2))
+            ),
+            month = java.time.YearMonth.of(2026, 11),
+            today = java.time.LocalDate.of(2026, 12, 5),
+            zone = zone,
+            monthlyBudgetCent = 300_000L
+        )
+        assertEquals(30, novSeries.totalDaysInMonth)
+        assertEquals(30, novSeries.lastActiveDay)
+        assertEquals(30, novSeries.cumulativeDailyCent.size)
+        assertEquals(5_000L, novSeries.cumulativeDailyCent.last())
+        assertEquals(10_000L, novSeries.dailyBudgetCent)
     }
 }

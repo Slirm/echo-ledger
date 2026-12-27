@@ -179,6 +179,52 @@ fun computePeriodExpenseSummary(
     )
 }
 
+data class HomeExpenseSeries(
+    val cumulativeDailyCent: List<Long>,
+    val totalDaysInMonth: Int,
+    val lastActiveDay: Int,
+    val dailyBudgetCent: Long
+)
+
+fun computeHomeExpenseSeries(
+    monthBills: List<Bill>,
+    month: YearMonth,
+    today: LocalDate,
+    zone: ZoneId,
+    monthlyBudgetCent: Long
+): HomeExpenseSeries {
+    val totalDays = month.lengthOfMonth()
+    val dailyDelta = LongArray(totalDays + 1)
+    var maxRecordedDay = 1
+    for (bill in monthBills) {
+        if (bill.type != BillType.EXPENSE && bill.type != BillType.REFUND) continue
+        val day = Instant.ofEpochMilli(bill.occurredAt).atZone(zone).dayOfMonth.coerceIn(1, totalDays)
+        if (day > maxRecordedDay) maxRecordedDay = day
+        dailyDelta[day] += if (bill.type == BillType.EXPENSE) bill.amountCent else -bill.amountCent
+    }
+    val currentMonth = YearMonth.from(today)
+    val lastDay = when {
+        month == currentMonth -> maxOf(today.dayOfMonth, maxRecordedDay).coerceAtMost(totalDays)
+        month.isAfter(currentMonth) -> 1
+        else -> totalDays
+    }.coerceAtLeast(1)
+
+    val cumulative = buildList(lastDay) {
+        var running = 0L
+        for (d in 1..lastDay) {
+            running += dailyDelta[d]
+            add(running.coerceAtLeast(0L))
+        }
+    }
+    val dailyBudget = if (monthlyBudgetCent > 0L) monthlyBudgetCent / totalDays else 0L
+    return HomeExpenseSeries(
+        cumulativeDailyCent = cumulative,
+        totalDaysInMonth = totalDays,
+        lastActiveDay = lastDay,
+        dailyBudgetCent = dailyBudget
+    )
+}
+
 fun formatStatsPeriodPrefix(
     selectedMonth: YearMonth,
     nowYear: Int,

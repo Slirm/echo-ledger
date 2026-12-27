@@ -173,37 +173,6 @@ fun GlassProgressBar(
 }
 
 @Composable
-fun TickPaceBar(
-    progress: Float,
-    modifier: Modifier = Modifier,
-    totalTicks: Int = 10
-) {
-    val clamped = progress.coerceIn(0f, 1f)
-    val activeCount = (clamped * totalTicks).toInt().coerceIn(0, totalTicks)
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        for (i in 0 until totalTicks) {
-            val isMarker = i == activeCount.coerceAtMost(totalTicks - 1) && clamped > 0f
-            val color = when {
-                isMarker -> EmeraldTokens.AccentBlue
-                i < activeCount -> Color(0xFFE5E7EB)
-                else -> Color(0xFF4B5162)
-            }
-            Box(
-                modifier = Modifier
-                    .width(3.dp)
-                    .height(if (isMarker) 13.dp else 10.dp)
-                    .clip(CircleShape)
-                    .background(color)
-            )
-        }
-    }
-}
-
-@Composable
 fun TabularAmountText(
     text: String,
     style: TextStyle,
