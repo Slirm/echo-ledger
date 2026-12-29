@@ -20,11 +20,20 @@ object LiveScreenBillParser {
         "WalletPayUI", "PayUI", "MspContainerActivity", "FlyBirdWindowActivity",
         "CashierActivity", "RemittanceUI"
     )
+    private val wechatTransferResultWindowClasses = listOf(
+        "UIPageFragmentActivity", "RemittanceResultNewUI", "RemittanceResultUI"
+    )
+    private val wechatReceivedResultWindowClasses = listOf(
+        "RemittanceDetailUI", "LuckyMoneyDetailUI", "LuckyMoneyNewDetailUI", "LuckyMoneyBeforeDetailUI"
+    )
     private val dedicatedPaymentResultWindowClasses = listOf(
         "WalletOrderInfoNewUI", "WalletOrderInfoUI",
-        "RemittanceResultNewUI", "RemittanceResultUI",
-        "LuckyMoneyDetailUI", "LuckyMoneyBeforeDetailUI",
+        "RemittanceResultNewUI", "RemittanceResultUI", "RemittanceDetailUI",
+        "LuckyMoneyDetailUI", "LuckyMoneyNewDetailUI", "LuckyMoneyBeforeDetailUI",
         "PayResultActivity", "ResultPageActivity"
+    )
+    private val nonPaymentWindowClasses = listOf(
+        "LauncherUI", "ChattingMainUI", "ChattingUI", "BaseScanUI", "ImagePreviewUI", "LocalMediaPickerUI"
     )
     private val liveResultStrongPhrases = listOf(
         "支付成功", "付款成功", "交易成功", "支付已完成", "扣款成功"
@@ -77,8 +86,47 @@ object LiveScreenBillParser {
         windowClass.isNotBlank() &&
             dedicatedPaymentResultWindowClasses.any { windowClass.contains(it, ignoreCase = true) }
 
+    fun isNonPaymentWindow(windowClass: String): Boolean =
+        windowClass.isNotBlank() &&
+            nonPaymentWindowClasses.any { windowClass.contains(it, ignoreCase = true) }
+
+    fun isWechatTransferCashierWindow(windowClass: String): Boolean =
+        windowClass.isNotBlank() && windowClass.contains("RemittanceUI", ignoreCase = true)
+
+    fun isWechatTransferResultWindow(windowClass: String): Boolean =
+        windowClass.isNotBlank() &&
+            wechatTransferResultWindowClasses.any { windowClass.contains(it, ignoreCase = true) }
+
+    fun isWechatReceivedResultWindow(windowClass: String): Boolean =
+        windowClass.isNotBlank() &&
+            wechatReceivedResultWindowClasses.any { windowClass.contains(it, ignoreCase = true) }
+
+    /**
+     * Restricts automatic background OCR strictly to WeChat notification-less flows
+     * (outgoing P2P transfer, incoming transfer receipt, incoming red packet).
+     */
+    fun isWechatNotificationlessScreen(text: String): Boolean {
+        val cleaned = LocalRegexParser.stripSelfBannerLines(text).trim()
+        if (cleaned.length < 4) return false
+        if (isExcludedNonPaymentScreen(cleaned)) return false
+        val hasSignal = LocalRegexParser.wechatP2pTransferRegex.containsMatchIn(cleaned) ||
+            isWechatReceivedIncomeScreen(cleaned)
+        if (!hasSignal) return false
+        return LocalRegexParser.extractAmountCent(cleaned) != null
+    }
+
+    private fun isWechatReceivedIncomeScreen(cleaned: String): Boolean =
+        LocalRegexParser.wechatDepositedToWalletRegex.containsMatchIn(cleaned) &&
+            (LocalRegexParser.wechatReceivedTransferRegex.containsMatchIn(cleaned) || cleaned.contains("的红包"))
+
     private fun isExcludedNonPaymentScreen(cleaned: String): Boolean {
-        if (liveResultExcludePhrases.any { cleaned.contains(it) }) return true
+        val receivedIncome = isWechatReceivedIncomeScreen(cleaned)
+        if (liveResultExcludePhrases.any { phrase ->
+                if (receivedIncome && phrase == "账单详情") false else cleaned.contains(phrase)
+            }
+        ) {
+            return true
+        }
         if (cashierTriggerKeywords.any { cleaned.contains(it) }) return true
         if (historicalRelativeTimeRegex.containsMatchIn(cleaned)) return true
         if (homeScreenMarkers.count { cleaned.contains(it) } >= 2) return true
@@ -100,11 +148,18 @@ object LiveScreenBillParser {
     fun hasPaymentCompletionHint(text: String, windowClass: String = ""): Boolean {
         val cleaned = LocalRegexParser.stripSelfBannerLines(text).trim()
         if (cleaned.isNotBlank() && isExcludedNonPaymentScreen(cleaned)) return false
-        if (windowClass.contains("WalletOrderInfo", ignoreCase = true)) return true
+        if (windowClass.contains("WalletOrderInfo", ignoreCase = true) ||
+            windowClass.contains("RemittanceDetailUI", ignoreCase = true) ||
+            windowClass.contains("LuckyMoneyDetailUI", ignoreCase = true) ||
+            windowClass.contains("LuckyMoneyNewDetailUI", ignoreCase = true) ||
+            windowClass.contains("LuckyMoneyBeforeDetailUI", ignoreCase = true)
+        ) {
+            return true
+        }
         if (cleaned.isBlank()) return false
         return hasStandaloneCompletionHeadline(cleaned) ||
             LocalRegexParser.wechatP2pTransferRegex.containsMatchIn(cleaned) ||
-            (cleaned.contains("已存入零钱") && (cleaned.contains("你已收款") || cleaned.contains("的红包")))
+            isWechatReceivedIncomeScreen(cleaned)
     }
 
     fun isLivePaymentResultScreen(text: String): Boolean {
@@ -113,8 +168,33 @@ object LiveScreenBillParser {
         if (isExcludedNonPaymentScreen(cleaned)) return false
         val hasCompletionSignal = hasStandaloneCompletionHeadline(cleaned) ||
             LocalRegexParser.wechatP2pTransferRegex.containsMatchIn(cleaned) ||
-            (cleaned.contains("已存入零钱") && (cleaned.contains("你已收款") || cleaned.contains("的红包")))
+            isWechatReceivedIncomeScreen(cleaned)
         if (!hasCompletionSignal) return false
+        return LocalRegexParser.extractAmountCent(cleaned) != null
+    }
+
+    private val maskedPayeeNonPaymentMarkers = listOf(
+        "全部账单", "账单详情", "交易详情", "交易单号", "商户单号", "转账单号", "订单编号", "订单号",
+        "相册", "视频通话", "你发起了一笔转账", "朋友圈", "通讯录",
+        "致电骑手", "联系骑手", "联系商家", "再来一单", "再买一单", "再次拼单",
+        "配送地址", "收货地址", "查看物流", "确认收货", "申请售后", "申请退款"
+    )
+
+    /**
+     * Detects a personal QR payment result page whose top "支付成功" headline is temporarily
+     * covered by a floating heads-up notification (e.g. "^善^（**善）" + "¥ 0.01" + "完成").
+     * Callers must gate this on active payment context (cashier armed or payment result window).
+     */
+    fun isMaskedPayeeCompletionScreen(text: String): Boolean {
+        val cleaned = LocalRegexParser.stripSelfBannerLines(text).trim()
+        if (cleaned.length < 6) return false
+        if (cashierTriggerKeywords.any { cleaned.contains(it) }) return false
+        if (maskedPayeeNonPaymentMarkers.any { cleaned.contains(it) }) return false
+        if (homeScreenMarkers.count { cleaned.contains(it) } >= 2) return false
+        val lines = cleaned.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val hasFinishBtn = lines.any { it == "完成" || it.startsWith("完成 ") || it.endsWith(" 完成") }
+        if (!hasFinishBtn) return false
+        if (lines.none { LocalRegexParser.extractMaskedPersonalPayeeNickname(it) != null }) return false
         return LocalRegexParser.extractAmountCent(cleaned) != null
     }
 
@@ -127,11 +207,13 @@ object LiveScreenBillParser {
         val amount = LocalRegexParser.extractAmountCent(cleaned) ?: 0L
         val txId = LocalRegexParser.extractTransactionId(cleaned).orEmpty()
         if (txId.isNotEmpty()) return "$sourceApp|$amount|tx:$txId"
-        val p2pPeer = LocalRegexParser.wechatP2pTransferRegex.find(cleaned)?.groupValues?.getOrNull(1)?.trim()
-        val redPacketSender = wechatRedPacketSenderRegex.find(cleaned)?.groupValues?.getOrNull(1)?.trim()
+        val isP2pTransfer = LocalRegexParser.wechatP2pTransferRegex.containsMatchIn(cleaned)
+        val isReceivedIncome = isWechatReceivedIncomeScreen(cleaned)
+        val isRedPacket = isReceivedIncome && wechatRedPacketSenderRegex.containsMatchIn(cleaned)
         val merchant = when {
-            !p2pPeer.isNullOrBlank() -> "p2p:$p2pPeer"
-            !redPacketSender.isNullOrBlank() -> "rp:$redPacketSender"
+            isP2pTransfer -> "微信转账"
+            isRedPacket -> "微信红包"
+            isReceivedIncome -> "微信转账收款"
             else -> extractLiveResultMerchant(cleaned, sourceApp)
                 ?: LocalRegexParser.extractMerchant(cleaned, sourceApp, fromScreenshot = true)
                 ?: "generic"
@@ -182,30 +264,90 @@ object LiveScreenBillParser {
         )
     }
 
+    fun parseForegroundEnrichmentBill(
+        text: String,
+        sourceApp: String,
+        expectedAmountCent: Long,
+        expectedType: BillType,
+        occurredAt: Long,
+        ruleLookup: (String) -> String?
+    ): Bill? {
+        val cleaned = LocalRegexParser.stripSelfBannerLines(text).trim()
+        if (cleaned.length < 4) return null
+
+        val live = parseLiveScreenBill(
+            text = cleaned,
+            sourceApp = sourceApp,
+            occurredAt = occurredAt,
+            ruleLookup = ruleLookup,
+            allowMaskedCompletion = true
+        )
+        if (live != null &&
+            live.amountCent == expectedAmountCent &&
+            live.type == expectedType &&
+            !LocalRegexParser.isGenericPaymentTitle(live.merchant, live.payMethod)
+        ) {
+            return live
+        }
+
+        // Fallback when notification already confirmed amount & app, and foreground shows a completion page
+        // whose "支付成功" headline is temporarily occluded (e.g. merchant name + amount + "完成").
+        if (cashierTriggerKeywords.any { cleaned.contains(it) }) return null
+        if (maskedPayeeNonPaymentMarkers.any { cleaned.contains(it) }) return null
+        if (homeScreenMarkers.count { cleaned.contains(it) } >= 2) return null
+        val lines = cleaned.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val hasCompletionAnchor = lines.any { it == "完成" || it.startsWith("完成 ") || it.endsWith(" 完成") } ||
+            liveResultStrongPhrases.any { cleaned.contains(it) }
+        if (!hasCompletionAnchor) return null
+        if (LocalRegexParser.extractAmountCent(cleaned) != expectedAmountCent) return null
+
+        val draft = LocalRegexParser.parseFallbackDraft(
+            text = cleaned,
+            source = BillSource.ACCESSIBILITY,
+            sourceApp = sourceApp,
+            occurredAt = occurredAt,
+            ruleLookup = ruleLookup
+        ) ?: return null
+        if (draft.amountCent != expectedAmountCent || draft.type != expectedType) return null
+        if (LocalRegexParser.isGenericPaymentTitle(draft.merchant, draft.payMethod)) return null
+        return draft.copy(
+            summary = if (draft.summary.startsWith("离线草稿")) "" else draft.summary,
+            source = BillSource.ACCESSIBILITY,
+            isDraft = false
+        )
+    }
+
     fun parseLiveScreenBill(
         text: String,
         sourceApp: String,
         occurredAt: Long,
-        ruleLookup: (String) -> String?
+        ruleLookup: (String) -> String?,
+        allowMaskedCompletion: Boolean = false
     ): Bill? {
         val cleanedText = LocalRegexParser.stripSelfBannerLines(text)
-        if (!isLivePaymentResultScreen(cleanedText)) return null
+        val validScreen = isLivePaymentResultScreen(cleanedText) ||
+            (allowMaskedCompletion && isMaskedPayeeCompletionScreen(cleanedText))
+        if (!validScreen) return null
         val amountCent = LocalRegexParser.extractAmountCent(cleanedText) ?: return null
         val actualOccurredAt = LocalRegexParser.extractOccurredAtMillis(cleanedText, occurredAt)
-        val isReceivedIncome = cleanedText.contains("已存入零钱") &&
-            (cleanedText.contains("你已收款") || cleanedText.contains("的红包"))
+        val isReceivedIncome = isWechatReceivedIncomeScreen(cleanedText)
+        // Skip historical "你已收款" pages opened later (e.g. >3 min after actual receipt timestamp)
+        if (isReceivedIncome &&
+            actualOccurredAt != occurredAt &&
+            kotlin.math.abs(occurredAt - actualOccurredAt) > 180_000L
+        ) {
+            return null
+        }
         val type = if (isReceivedIncome) BillType.INCOME else LocalRegexParser.detectType(cleanedText)
         val payMethod = LocalRegexParser.detectPayMethod(cleanedText, sourceApp)
-        val p2pPeer = LocalRegexParser.wechatP2pTransferRegex.find(cleanedText)?.groupValues?.getOrNull(1)?.trim()
-        val redPacketSender = if (isReceivedIncome) {
-            wechatRedPacketSenderRegex.find(cleanedText)?.groupValues?.getOrNull(1)?.trim()
-        } else null
+        val isP2pTransfer = LocalRegexParser.wechatP2pTransferRegex.containsMatchIn(cleanedText)
+        val isRedPacket = isReceivedIncome && wechatRedPacketSenderRegex.containsMatchIn(cleanedText)
 
         val productSummary = LocalRegexParser.extractProductSummary(cleanedText)
         val rawMerchant = when {
-            !p2pPeer.isNullOrBlank() -> "转账 · $p2pPeer"
-            isReceivedIncome && !redPacketSender.isNullOrBlank() -> "${redPacketSender}的红包"
-            isReceivedIncome && cleanedText.contains("你已收款") -> "微信转账收款"
+            isP2pTransfer -> "微信转账"
+            isRedPacket -> "微信红包"
+            isReceivedIncome && LocalRegexParser.wechatReceivedTransferRegex.containsMatchIn(cleanedText) -> "微信转账收款"
             else -> extractLiveResultMerchant(cleanedText, sourceApp)
                 ?: LocalRegexParser.extractMerchant(cleanedText, sourceApp, fromScreenshot = true)
                 ?: payMethod.ifEmpty { "自动记账" }
@@ -213,7 +355,7 @@ object LiveScreenBillParser {
         val resolution = LocalRegexParser.resolvePlatformMerchant(rawMerchant, productSummary, cleanedText, sourceApp)
         val merchant = resolution.merchant
         val summary = when {
-            !p2pPeer.isNullOrBlank() -> "微信支付转账"
+            isP2pTransfer -> "微信支付转账"
             isReceivedIncome -> "微信零钱入账"
             resolution.extractedFromProduct -> ""
             !productSummary.isNullOrBlank() -> productSummary
@@ -281,6 +423,9 @@ object LiveScreenBillParser {
                 LocalRegexParser.cleanCandidateTitle(lines[amtIdx + 1], fullMerchant)?.let { return it }
             }
         }
+
+        // 3b. Personal QR masked payee fallback when OCR misreads "¥" as "*" or merges lines
+        lines.firstNotNullOfOrNull { LocalRegexParser.extractMaskedPersonalPayeeNickname(it) }?.let { return it }
 
         return fullMerchant?.let { LocalRegexParser.cleanCandidateTitle(it, null) ?: it }
             ?: when (sourceApp) {

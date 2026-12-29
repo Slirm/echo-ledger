@@ -34,13 +34,15 @@ object LocalRegexParser {
         "微信支付", "支付宝", "支付方式", "付款方式", "收款方", "商户全称", "交易单号", "订单编号",
         "商户单号", "商家订单号", "当前状态", "支付时间", "创建时间", "商品说明", "收单机构",
         "账单详情", "全部账单", "订单已完成", "商品费用", "查看全部订单信息", "确认收货", "申请售后",
-        "再次拼单", "再来一单", "致电骑手", "美团外卖", "退款成功", "消费", "扣款"
+        "再次拼单", "再来一单", "致电骑手", "美团外卖", "退款成功", "消费", "扣款",
+        "已存入零钱", "存入零钱", "资金已存入零", "资金己存入零"
     )
 
     // Specific refund completion phrases only (excludes Taobao/Pinduoduo "极速退款 / 申请退款 / 无理由退货")
     private val refundKeywords = listOf("退款成功", "已退款", "退款到账", "退款金额", "退回", "已退", "冲正")
+    private val outgoingTransferKeywords = listOf("待对方确认收款", "等待对方收款", "待确认收款", "你发起了一笔转账")
     private val expenseStrongKeywords = listOf("支付成功", "付款成功", "交易成功", "订单已完成", "确认收货", "支出", "付款", "消费", "扣款", "实付")
-    private val incomeKeywords = listOf("收款", "到账", "入账", "转入", "工资", "代发", "收到")
+    private val incomeKeywords = listOf("收款", "到账", "入账", "转入", "工资", "代发", "收到", "已存入零钱", "存入零钱")
 
     private val receiptMarkers = listOf("当前状态", "收单机构", "清算机构", "账单详情", "全部账单")
 
@@ -54,6 +56,11 @@ object LocalRegexParser {
     private val rewardQuotaNoiseRegex = Regex("""\d+\s*/\s*\d+\s*次|第\s*\d+\s*次|\d+(?:\.\d+)?\s*折|等?\d+万?\+?\s*人(?:喜欢|关注|评价|购买|拼过)|月销\s*\d+""")
     private val longCodeTokenRegex = Regex("""[A-Za-z0-9\-_]{10,}""")
     private val maskedAccountRegex = Regex("""\d{2,4}\*{2,}\d{2,4}""")
+    // Personal QR / P2P masked payee format such as "^善^（**善）", "善(**善)", "张三(*三)",
+    // tolerating ML Kit OCR misreading "**" as '*“' or extra trailing tokens like "完成 *0.01"
+    private val maskedPersonalPayeeRegex = Regex(
+        """([^\n（）()]{1,20}?)\s*[（(]\s*(?=[^）)]*[*＊])[*＊·•"'“”‘’°`^\s]{1,6}([\u4e00-\u9fffA-Za-z0-9]{1,3})\s*[）)]"""
+    )
     private val statusBarTokenRegex = Regex("""^(?:\d{1,3}%|5G|4G|HD|VoLTE|Wi-?Fi|NFC)$""", RegexOption.IGNORE_CASE)
     private val promoPrefixRegex = Regex("""^(?:前往|点击|查看|立即领取|去领取|已用|本单|恭喜|欢迎|感谢)""")
     private val summaryIgnorePrefixRegex = Regex("""^(?:商户单号|交易单号|转账单号|商家订单号|订单编号|订单号|流水号|暂无|未填写|点击查看|无$)""")
@@ -75,6 +82,10 @@ object LocalRegexParser {
         """^\s*(?:(?:支出|收入)\s*)?[-+−–—－﹣―一~_＋﹢]?\s*[¥￥]?\s*(\d{1,7}(?:,\d{3})*\.\d{1,2})\s*元?(?:\s+(?:支出|收入)\s*\d{1,7}(?:,\d{3})*(?:\.\d{1,2})?\s*元)?\s*$"""
     )
     internal val wechatP2pTransferRegex = Regex("""待\s*([^\s\n]{1,18}?)\s*确认收款""")
+    // Tolerates ML Kit OCR frequently confusing "已" with "己" and truncating trailing "钱"
+    internal val wechatReceivedTransferRegex = Regex("""你\s*[已己]\s*收款""")
+    internal val wechatDepositedToWalletRegex = Regex("""(?:[已己]\s*存入零钱|资金\s*[已己]\s*存入零)""")
+    private val wechatRedPacketTitleRegex = Regex("""([^\s\n]{1,18}?的红包)""")
     private val alipayPeerAccountRegex = Regex("""对方账户\s*[:：]?\s*([^\n]{2,28})""")
 
     private val receiptNavTokens = setOf("全部账单", "账单详情", "服务", "交易详情")
@@ -91,7 +102,9 @@ object LocalRegexParser {
     private val selfBannerStatusMarkers = listOf("已自动记账", "已合并记账", "草稿待精修", "下次同商户自动归类", "已改为「")
     private val selfBannerAmountTailRegex = Regex("""[-+−–—－一]?\s*[¥￥]\s*\d{1,7}(?:,\d{3})*\.\d{2}(?:\s+.*)?$""")
     private val selfBannerToggleRegex = Regex("""^支出\s+收入$""")
-    private val selfBannerMetaUndoRegex = Regex("""(?:·|・)\s*(?:微信支付|支付宝|云闪付|银行卡|零钱|花呗|.*银行)?.*撤销\s*$|^撤销\s*$""")
+    private val selfBannerMetaUndoRegex = Regex(
+        """(?:(?:[·・•∙.,，|]\s*|\s+)(?:微信支付|支付宝|云闪付|银行卡|零钱|花呗|.*银行)?[^\n]{0,36}撤销[^\u4e00-\u9fffA-Za-z0-9]{0,2}$|^撤销[^\u4e00-\u9fffA-Za-z0-9]{0,2}$)"""
+    )
 
     private val ignoredHeaderWords = setOf(
         "全部账单", "账单详情", "交易详情", "服务", "支付成功", "付款成功", "交易成功", "退款成功",
@@ -160,6 +173,9 @@ object LocalRegexParser {
     private val transactionIdRegex = Regex("""(?:交易单号|转账单号|商户单号|商家订单号|付款单号|商家单号|订单编号|订单号|交易流水号|流水号)\s*[:：]?\s*([A-Za-z0-9\-]{8,42})""")
 
     // Allow zero or more spaces (\s*) between 日 and HH:mm because ML Kit Chinese OCR often omits that space
+    private val receivedDateTimeRegex = Regex(
+        """(?:收款时间|到账时间)\s*[:：]?\s*(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})[日号]?\s*(\d{1,2})\s*[:：]\s*(\d{1,2})(?:\s*[:：]\s*(\d{1,2}))?"""
+    )
     private val labeledDateTimeRegex = Regex(
         """(?:支付时间|交易时间|创建时间|付款时间|转账时间|收款时间|退款时间|订单时间|到账时间|下单时间|成交时间|时间)\s*[:：]?\s*(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})[日号]?\s*(\d{1,2})\s*[:：]\s*(\d{1,2})(?:\s*[:：]\s*(\d{1,2}))?"""
     )
@@ -216,10 +232,7 @@ object LocalRegexParser {
         val hasLegacyMarker = selfBannerStatusMarkers.any { text.contains(it) } ||
             text.contains("换分类") ||
             text.contains("改分类")
-        val hasModernMarker = text.contains("撤销") && (
-            text.contains("支出") && text.contains("收入") ||
-                text.contains("·") || text.contains("・")
-            )
+        val hasModernMarker = text.contains("撤销")
         if (!hasLegacyMarker && !hasModernMarker) {
             return text
         }
@@ -245,14 +258,21 @@ object LocalRegexParser {
             if (isAction) {
                 dropIndices.add(i)
             }
-            // Match redesigned frosted banner: [支出 收入] + [merchant -¥X.XX] + [category · payMethod 撤销]
-            if (selfBannerMetaUndoRegex.containsMatchIn(line)) {
-                val prevIdx = (i - 1 downTo (i - 2).coerceAtLeast(0))
-                    .firstOrNull { rawLines[it].trim().isNotEmpty() }
-                val prevLine = prevIdx?.let { rawLines[it].trim() }.orEmpty()
-                if (prevIdx != null && selfBannerAmountTailRegex.containsMatchIn(prevLine)) {
-                    dropIndices.add(i)
-                    dropIndices.add(prevIdx)
+            // Match redesigned frosted banner (even if "·" is dropped or misread by OCR)
+            // and fallback system notification banner ("merchant -¥X.XX" / "detail" / "撤销" near top).
+            val isMetaUndo = selfBannerMetaUndoRegex.containsMatchIn(line)
+            val isStandaloneUndoNearTop = i <= 7 && line.startsWith("撤销") && line.length <= 4
+            if (isMetaUndo || isStandaloneUndoNearTop) {
+                val prevIdx = (i - 1 downTo (i - 3).coerceAtLeast(0))
+                    .firstOrNull {
+                        val candidate = rawLines[it].trim()
+                        candidate.isNotEmpty() && selfBannerAmountTailRegex.containsMatchIn(candidate)
+                    }
+                if (prevIdx != null) {
+                    // Remove the meta row, any subtitle row between amount and undo, and the amount row itself
+                    for (k in prevIdx..i) {
+                        dropIndices.add(k)
+                    }
                     // Also drop the "支出 收入" toggle row immediately above the amount row
                     val toggleIdx = (prevIdx - 1 downTo (prevIdx - 2).coerceAtLeast(0))
                         .firstOrNull { rawLines[it].trim().isNotEmpty() }
@@ -272,9 +292,21 @@ object LocalRegexParser {
         return rawLines.filterIndexed { idx, _ -> idx !in dropIndices }.joinToString("\n")
     }
 
+    private val wechatChatListHeaderRegex = Regex("""(?m)^\s*(?:\d{1,2}:\d{2}\s+)?微信\s*[（(]\d+[）)]""")
+    private val singleBillStrongReceiptMarkers = listOf(
+        "支付成功", "付款成功", "交易成功", "退款成功", "账单详情", "交易详情",
+        "当前状态", "支付时间", "创建时间", "交易单号", "商户单号", "实付款"
+    )
+
     fun looksLikeBillText(text: String, fromScreenshot: Boolean): Boolean {
         val cleaned = stripSelfBannerLines(text).trim()
         if (cleaned.length < 4) return false
+        if (fromScreenshot &&
+            wechatChatListHeaderRegex.containsMatchIn(cleaned) &&
+            singleBillStrongReceiptMarkers.none { cleaned.contains(it) }
+        ) {
+            return false
+        }
         val hasAmount = extractAmountCent(cleaned) != null
         if (!hasAmount) return false
         val keywords = if (fromScreenshot) screenshotStrongKeywords else billKeywords
@@ -414,6 +446,8 @@ object LocalRegexParser {
         }
         val category = if (platformInfo != null) {
             ruleLookup(platformInfo.title)?.takeIf { it.isNotBlank() } ?: platformInfo.defaultCategory
+        } else if (type == BillType.INCOME && wechatDepositedToWalletRegex.containsMatchIn(cleanedText)) {
+            ruleLookup(merchant)?.takeIf { it.isNotBlank() } ?: "其它收入"
         } else {
             inferCategory(merchant, productSummary.orEmpty(), cleanedText, ruleLookup)
         }
@@ -755,7 +789,9 @@ object LocalRegexParser {
         fallbackMillis: Long,
         zone: ZoneId = ZoneId.systemDefault()
     ): Long {
-        val fullMatch = labeledDateTimeRegex.find(text) ?: fallbackDateTimeRegex.find(text)
+        val fullMatch = receivedDateTimeRegex.find(text)
+            ?: labeledDateTimeRegex.find(text)
+            ?: fallbackDateTimeRegex.find(text)
         if (fullMatch != null) {
             runCatching {
                 val year = fullMatch.groupValues[1].toInt()
@@ -840,6 +876,10 @@ object LocalRegexParser {
         refundKeywords.any { text.contains(it) } -> BillType.REFUND
         signedExpenseLineRegex.containsMatchIn(text) -> BillType.EXPENSE
         signedIncomeLineRegex.containsMatchIn(text) -> BillType.INCOME
+        // Outgoing P2P transfer ("待 xxx 确认收款" / "待对方确认收款") contains "收款" but is an EXPENSE
+        (wechatP2pTransferRegex.containsMatchIn(text) || outgoingTransferKeywords.any { text.contains(it) }) &&
+            !wechatReceivedTransferRegex.containsMatchIn(text) &&
+            !wechatDepositedToWalletRegex.containsMatchIn(text) -> BillType.EXPENSE
         expenseStrongKeywords.any { text.contains(it) } -> BillType.EXPENSE
         incomeKeywords.any { text.contains(it) } -> BillType.INCOME
         else -> BillType.EXPENSE
@@ -859,8 +899,12 @@ object LocalRegexParser {
     }
 
     internal fun extractMerchant(text: String, sourceApp: String, fromScreenshot: Boolean): String? {
-        wechatP2pTransferRegex.find(text)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }?.let {
-            return "转账 · $it"
+        if (wechatP2pTransferRegex.containsMatchIn(text)) {
+            return "微信转账"
+        }
+        if (wechatDepositedToWalletRegex.containsMatchIn(text)) {
+            if (wechatRedPacketTitleRegex.containsMatchIn(text)) return "微信红包"
+            if (wechatReceivedTransferRegex.containsMatchIn(text)) return "微信转账收款"
         }
         val fullMerchant = fullMerchantRegex.find(text)?.groupValues?.getOrNull(1)?.trim()
         val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
@@ -888,13 +932,20 @@ object LocalRegexParser {
         // 2. Non-receipt visual screens (e.g. live payment completion page with standalone amount)
         val amountLineIdx = lines.indexOfFirst { standaloneAmountLineRegex.matches(it) }
         if (amountLineIdx >= 0) {
-            if (amountLineIdx - 1 >= 0) {
-                cleanCandidateTitle(lines[amountLineIdx - 1], fullMerchant)?.let { return it }
+            val aboveIdx = if (amountLineIdx - 1 >= 0 && (lines[amountLineIdx - 1] == "¥" || lines[amountLineIdx - 1] == "￥")) {
+                amountLineIdx - 2
+            } else {
+                amountLineIdx - 1
+            }
+            if (aboveIdx >= 0) {
+                cleanCandidateTitle(lines[aboveIdx], fullMerchant)?.let { return it }
             }
             if (amountLineIdx + 1 < lines.size) {
                 cleanCandidateTitle(lines[amountLineIdx + 1], fullMerchant)?.let { return it }
             }
         }
+        // Fallback when OCR misreads "¥ 0.01" as "*0.01" on a personal QR payment result screen
+        lines.firstNotNullOfOrNull { extractMaskedPersonalPayeeNickname(it) }?.let { return it }
 
         // 3. Explicit store headers (for screenshots) or verb-guarded phrasings (for notifications)
         val fallbackRegexes = if (fromScreenshot) screenshotMerchantRegexes else notificationMerchantRegexes
@@ -951,12 +1002,29 @@ object LocalRegexParser {
         return tokens.isNotEmpty() && tokens.all { it in receiptNavTokens }
     }
 
+    internal fun extractMaskedPersonalPayeeNickname(rawLine: String): String? {
+        val line = stripTrailingAmountFromMerchant(rawLine.trim())
+            .replace(Regex("""^\d{1,2}:\d{2}\s*[.·•…\s]*"""), "")
+            .trim()
+        val match = maskedPersonalPayeeRegex.find(line) ?: return null
+        val nick = match.groupValues[1].trim()
+        if (nick.isEmpty() || nick.length > 20) return null
+        val hasReadable = nick.any { ch -> ch.isLetterOrDigit() || ch in '\u4e00'..'\u9fff' }
+        if (!hasReadable) return null
+        if (nick in ignoredHeaderWords || ignoredLineSubstrings.any { nick.contains(it) }) return null
+        if (Regex("""20\d{2}\s*[年\-/.]|\d{1,2}:\d{2}""").containsMatchIn(nick)) return null
+        return nick
+    }
+
     internal fun cleanCandidateTitle(rawLine: String, fullMerchant: String?): String? {
         val trimmedRaw = rawLine.trim()
         if (trimmedRaw.isEmpty()) return null
         if (Regex("""(?:支出|收入)\s*[¥￥]?\s*\d""").containsMatchIn(trimmedRaw)) return null
         if (totalRowKeywordRegex.containsMatchIn(trimmedRaw)) return null
         if (discountNoiseWords.any { trimmedRaw.contains(it) }) return null
+
+        // Preserve personal QR payee nicknames even when short or symbol-wrapped (e.g. "^善^（**善）" -> "^善^")
+        extractMaskedPersonalPayeeNickname(trimmedRaw)?.let { return it }
 
         var line = stripTrailingAmountFromMerchant(trimmedRaw)
             .trimStart('×', '✕', 'X', '<', '‹', '>', '♡', '✔', ' ')

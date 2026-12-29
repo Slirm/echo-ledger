@@ -22,12 +22,17 @@ import com.example.snapledger.data.parseRecurringBills
 import com.example.snapledger.data.parseStringList
 import com.example.snapledger.data.serializeRecurringBills
 import com.example.snapledger.data.serializeStringList
+import com.example.snapledger.domain.BannerOverlayZone
 import com.example.snapledger.domain.BillDeduplicator
 import com.example.snapledger.domain.BillListRow
 import com.example.snapledger.domain.BillPipeline
 import com.example.snapledger.domain.LiveScreenBillParser
+import com.example.snapledger.domain.LocalOcrEngine
 import com.example.snapledger.domain.LocalRegexParser
+import com.example.snapledger.domain.OcrPositionedLine
 import com.example.snapledger.domain.RecurringBillRunner
+import com.example.snapledger.domain.UpsertAction
+import com.example.snapledger.domain.UpsertResult
 import com.example.snapledger.domain.buildBillTimelineRows
 import com.example.snapledger.domain.computeHomeExpenseSeries
 import com.example.snapledger.domain.computeHomeMonthRange
@@ -832,7 +837,7 @@ class LedgerCoreTest {
         assertNotNull(transferBill)
         assertEquals(BillType.EXPENSE, transferBill!!.type)
         assertEquals(1L, transferBill.amountCent)
-        assertEquals("转账 · 青山入我怀", transferBill.merchant)
+        assertEquals("微信转账", transferBill.merchant)
         assertEquals("微信支付转账", transferBill.summary)
         assertEquals("微信支付", transferBill.payMethod)
         assertEquals(BillSource.ACCESSIBILITY, transferBill.source)
@@ -906,7 +911,7 @@ class LedgerCoreTest {
         )
         assertNotNull(merged)
         assertEquals(101L, merged!!.id)
-        assertEquals("转账 · 青山入我怀", merged.merchant)
+        assertEquals("微信转账", merged.merchant)
 
         // 7. WeChat Mini-Program Desc-only payment success screen with 原价/优惠 noise
         val miniAppDescSuccess = """
@@ -943,7 +948,7 @@ class LedgerCoreTest {
         )
         assertNotNull(pendingBill)
         assertEquals(2500L, pendingBill!!.amountCent)
-        assertEquals("转账 · 张三", pendingBill.merchant)
+        assertEquals("微信转账", pendingBill.merchant)
 
         // 9. WeChat Red Packet Received -> INCOME
         val redPacketScreen = """
@@ -961,7 +966,7 @@ class LedgerCoreTest {
         assertNotNull(rpBill)
         assertEquals(BillType.INCOME, rpBill!!.type)
         assertEquals(888L, rpBill.amountCent)
-        assertEquals("小李的红包", rpBill.merchant)
+        assertEquals("微信红包", rpBill.merchant)
 
         // 10. Single WeChat QR Transfer Bill Detail page opened directly via Accessibility (no screenshot)
         assertFalse(LiveScreenBillParser.isSingleBillDetailScreen(billHistoryList))
@@ -2106,5 +2111,557 @@ class LedgerCoreTest {
         assertEquals(30, novSeries.cumulativeDailyCent.size)
         assertEquals(5_000L, novSeries.cumulativeDailyCent.last())
         assertEquals(10_000L, novSeries.dailyBudgetCent)
+    }
+
+    @Test
+    fun bannerOverlayZoneAndFallbackExcisionPreventOldBannerAmountLeak() {
+        // 1. Exact overlay Y-zone strips the previous floating banner even without signature text
+        val linesWithBanner = listOf(
+            OcrPositionedLine("10:55", left = 40, top = 40, bottom = 75),
+            OcrPositionedLine("支付宝", left = 160, top = 210, bottom = 265),
+            OcrPositionedLine("-¥50.00", left = 820, top = 205, bottom = 270),
+            OcrPositionedLine("鸡柳大人", left = 360, top = 760, bottom = 825),
+            OcrPositionedLine("-22.80", left = 420, top = 860, bottom = 940),
+            OcrPositionedLine("交易成功", left = 410, top = 970, bottom = 1015),
+            OcrPositionedLine("支付时间 2026-12-28 10:55:10", left = 80, top = 1100, bottom = 1145)
+        )
+        val zoneStripped = LocalOcrEngine.filterAndReconstructRows(
+            positionedInput = linesWithBanner,
+            imageHeight = 2400,
+            overlayZone = BannerOverlayZone(topRatio = 0.05f, bottomRatio = 0.16f)
+        )
+        assertFalse(zoneStripped.contains("50.00"))
+        assertTrue(zoneStripped.contains("22.80"))
+        assertEquals(2280L, LocalRegexParser.extractAmountCent(zoneStripped))
+
+        // 2. Heuristic fallback strips modern 3-row banner even when "·" is dropped and amount font is tall
+        val noisyBannerLines = listOf(
+            OcrPositionedLine("支出 收入", left = 80, top = 120, bottom = 158),
+            OcrPositionedLine("瑞幸咖啡", left = 180, top = 200, bottom = 268),
+            OcrPositionedLine("-¥9.90", left = 800, top = 196, bottom = 272),
+            OcrPositionedLine("饮料 微信支付 撤销", left = 80, top = 310, bottom = 342),
+            OcrPositionedLine("账单详情", left = 420, top = 560, bottom = 610),
+            OcrPositionedLine("鸡柳大人", left = 360, top = 760, bottom = 825),
+            OcrPositionedLine("-22.80", left = 420, top = 860, bottom = 940),
+            OcrPositionedLine("交易成功", left = 410, top = 970, bottom = 1015)
+        )
+        val heuristicStripped = LocalOcrEngine.filterAndReconstructRows(
+            positionedInput = noisyBannerLines,
+            imageHeight = 2400,
+            overlayZone = null
+        )
+        assertFalse(heuristicStripped.contains("9.90"))
+        assertFalse(heuristicStripped.contains("瑞幸咖啡"))
+        assertFalse(heuristicStripped.contains("撤销"))
+        assertEquals(2280L, LocalRegexParser.extractAmountCent(heuristicStripped))
+
+        // 3. Text-level stripSelfBannerLines handles missing "·" and top system heads-up notification layout
+        val modernNoDotText = """
+            支出 收入
+            瑞幸咖啡 -¥9.90
+            饮料 微信支付 撤销
+            鸡柳大人
+            -22.80
+            交易成功
+        """.trimIndent()
+        val strippedNoDot = LocalRegexParser.stripSelfBannerLines(modernNoDotText)
+        assertFalse(strippedNoDot.contains("9.90"))
+        assertEquals(2280L, LocalRegexParser.extractAmountCent(strippedNoDot))
+
+        val fallbackNotifText = """
+            瑞幸咖啡 -¥9.90
+            饮料 · 微信支付
+            撤销
+            鸡柳大人
+            -22.80
+            交易成功
+        """.trimIndent()
+        val strippedNotif = LocalRegexParser.stripSelfBannerLines(fallbackNotifText)
+        assertFalse(strippedNotif.contains("9.90"))
+        assertEquals(2280L, LocalRegexParser.extractAmountCent(strippedNotif))
+
+        // Normal receipt containing "撤销" in body is preserved
+        val normalWithUndoWord = """
+            账单详情
+            鸡柳大人
+            -22.80
+            交易成功
+            备注 申请撤销投诉已完成
+        """.trimIndent()
+        assertTrue(LocalRegexParser.stripSelfBannerLines(normalWithUndoWord).contains("申请撤销投诉已完成"))
+    }
+
+    @Test
+    fun instantScreenshotHandshakeHandlesInFlightAndExtendedWindowAndUpsertActionTriState() =
+        kotlinx.coroutines.runBlocking {
+            val t0 = 1_798_500_000_000L
+            // 1. In-flight capture waits and returns true once instant capture succeeds
+            BillPipeline.markInstantScreenshotStarted(t0)
+            val waiter = java.util.concurrent.atomic.AtomicBoolean(false)
+            val bg = Thread {
+                Thread.sleep(150L)
+                BillPipeline.markInstantScreenshotSucceeded(t0)
+                waiter.set(true)
+            }
+            bg.start()
+            assertTrue(BillPipeline.shouldSkipForInstantScreenshot((t0 + 4_500L) / 1000L, maxWaitMs = 1_000L))
+            assertTrue(waiter.get())
+            bg.join()
+
+            // 2. Old task finish must never clear a newer in-flight task
+            val t1 = t0 + 10_000L
+            val t2 = t1 + 1_000L
+            BillPipeline.markInstantScreenshotStarted(t1)
+            BillPipeline.markInstantScreenshotStarted(t2)
+            BillPipeline.markInstantScreenshotFinished(t1)
+            val t2Result = java.util.concurrent.atomic.AtomicBoolean(false)
+            val t2Thread = Thread {
+                Thread.sleep(120L)
+                BillPipeline.markInstantScreenshotFinished(t2)
+                t2Result.set(true)
+            }
+            t2Thread.start()
+            assertFalse(BillPipeline.shouldSkipForInstantScreenshot(t2 / 1000L, maxWaitMs = 1_000L))
+            assertTrue(t2Result.get())
+            t2Thread.join()
+
+            // 3. UpsertResult derives three-state action cleanly for INSERTED / ENRICHED / UNCHANGED
+            val sampleBill = Bill(
+                id = 1L,
+                type = BillType.EXPENSE,
+                amountCent = 2280L,
+                merchant = "鸡柳大人",
+                category = "餐饮"
+            )
+            assertEquals(UpsertAction.INSERTED, UpsertResult(sampleBill, merged = false, exactDuplicate = false).action)
+            assertEquals(UpsertAction.ENRICHED, UpsertResult(sampleBill, merged = true, exactDuplicate = false).action)
+            assertEquals(UpsertAction.UNCHANGED, UpsertResult(sampleBill, merged = true, exactDuplicate = true).action)
+        }
+
+    @Test
+    fun wechatPersonalQrMaskedPayeeExtractsNicknameEvenUnderNotificationOverlay() {
+        // 1. Masked personal payee regex extracts clean nickname while leaving store branch names alone
+        assertEquals("^善^", LocalRegexParser.extractMaskedPersonalPayeeNickname("^善^（**善）"))
+        assertEquals("善", LocalRegexParser.extractMaskedPersonalPayeeNickname("善(**善)"))
+        assertEquals("张三", LocalRegexParser.extractMaskedPersonalPayeeNickname("张三（*三）"))
+        assertEquals("老王", LocalRegexParser.extractMaskedPersonalPayeeNickname("老王 (***王)"))
+        assertEquals("^善^", LocalRegexParser.extractMaskedPersonalPayeeNickname("^善^（**善） -¥0.01"))
+        // Real ML Kit OCR outputs observed on device (quote-garbled "**", merged "完成 *0.01", status-bar prefix)
+        assertEquals("^善^", LocalRegexParser.extractMaskedPersonalPayeeNickname("^善^(*“善)"))
+        assertEquals("^善^", LocalRegexParser.extractMaskedPersonalPayeeNickname("20:01 .. ^善^(*“善) 0.01 完成"))
+        assertEquals("^善^", LocalRegexParser.extractMaskedPersonalPayeeNickname("^善^(**善)  完成 *0.01  截长屏 发送 小愛识屏 完成"))
+        assertNull(LocalRegexParser.extractMaskedPersonalPayeeNickname("foo(\"bar\")"))
+        assertNull(LocalRegexParser.extractMaskedPersonalPayeeNickname("汇潮记(萝岗店)"))
+        assertNull(LocalRegexParser.extractMaskedPersonalPayeeNickname("库迪咖啡（共1件）"))
+
+        // 2. Standard WeChat personal QR success page keeps nickname instead of falling back to "微信支付"
+        val normalPersonalQr = """
+            支付成功
+            ^善^（**善）
+            ¥ 0.01
+            完成
+        """.trimIndent()
+        val parsedNormal = LiveScreenBillParser.parseLiveScreenBill(
+            text = normalPersonalQr,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_544_520_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(parsedNormal)
+        assertEquals("^善^", parsedNormal!!.merchant)
+        assertEquals(1L, parsedNormal.amountCent)
+        assertEquals("购物", parsedNormal.category)
+        assertEquals("微信支付", parsedNormal.payMethod)
+
+        // 3. Exact screenshot scenario where top heads-up notification covers "支付成功"
+        val occludedPersonalQr = """
+            19:42
+            服务号  19:42
+            中国银行微银行：交易成功提醒
+            ^善^（**善）
+            ¥ 0.01
+            完成
+        """.trimIndent()
+        assertFalse(LiveScreenBillParser.isLivePaymentResultScreen(occludedPersonalQr))
+        assertTrue(LiveScreenBillParser.isMaskedPayeeCompletionScreen(occludedPersonalQr))
+        assertNull(
+            LiveScreenBillParser.parseLiveScreenBill(
+                text = occludedPersonalQr,
+                sourceApp = "com.tencent.mm",
+                occurredAt = 1_798_544_520_000L,
+                ruleLookup = { null },
+                allowMaskedCompletion = false
+            )
+        )
+        val parsedOccluded = LiveScreenBillParser.parseLiveScreenBill(
+            text = occludedPersonalQr,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_544_520_000L,
+            ruleLookup = { null },
+            allowMaskedCompletion = true
+        )
+        assertNotNull(parsedOccluded)
+        assertEquals("^善^", parsedOccluded!!.merchant)
+        assertEquals(1L, parsedOccluded.amountCent)
+        assertEquals("微信支付", parsedOccluded.payMethod)
+
+        // Split "¥" and "0.01" lines also resolve to "^善^"
+        val splitAmountQr = """
+            ^善^（**善）
+            ¥
+            0.01
+            完成
+        """.trimIndent()
+        val parsedSplit = LiveScreenBillParser.parseLiveScreenBill(
+            text = splitAmountQr,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_544_520_000L,
+            ruleLookup = { null },
+            allowMaskedCompletion = true
+        )
+        assertEquals("^善^", parsedSplit?.merchant)
+        assertEquals(1L, parsedSplit?.amountCent)
+
+        // Non-payee screens with "完成" and amount must not match masked fallback
+        assertFalse(LiveScreenBillParser.isMaskedPayeeCompletionScreen("普通页面\n¥ 12.00\n完成"))
+
+        // 4. Screenshot fallback parses 3-line personal QR result cleanly
+        val shotOnlyThreeLines = "^善^（**善）\n¥ 0.01\n完成"
+        val parsedShot = LocalRegexParser.parseFallbackDraft(
+            text = shotOnlyThreeLines,
+            source = BillSource.SCREENSHOT,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_545_158_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(parsedShot)
+        assertEquals("^善^", parsedShot!!.merchant)
+        assertEquals(1L, parsedShot.amountCent)
+        assertEquals("微信支付", parsedShot.payMethod)
+
+        val splitShot = LocalRegexParser.parseFallbackDraft(
+            text = "^善^（**善）\n¥\n0.01\n完成",
+            source = BillSource.SCREENSHOT,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_545_158_000L,
+            ruleLookup = { null }
+        )
+        assertEquals("^善^", splitShot?.merchant)
+        assertEquals(1L, splitShot?.amountCent)
+
+        val starAmountShot = "^善^(**善)\n*0.01\n完成"
+        assertTrue(LiveScreenBillParser.isMaskedPayeeCompletionScreen(starAmountShot))
+        val parsedStarShot = LocalRegexParser.parseFallbackDraft(
+            text = starAmountShot,
+            source = BillSource.SCREENSHOT,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_545_158_000L,
+            ruleLookup = { null }
+        )
+        assertEquals("^善^", parsedStarShot?.merchant)
+        assertEquals(1L, parsedStarShot?.amountCent)
+        val mergedLineOcr = "^善^(**善)  完成 *0.01  截长屏 发送 小愛识屏 完成"
+        assertTrue(LiveScreenBillParser.isMaskedPayeeCompletionScreen(mergedLineOcr))
+        val parsedMergedLine = LiveScreenBillParser.parseLiveScreenBill(
+            text = mergedLineOcr,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_545_158_000L,
+            ruleLookup = { null },
+            allowMaskedCompletion = true
+        )
+        assertEquals("^善^", parsedMergedLine?.merchant)
+        assertEquals(1L, parsedMergedLine?.amountCent)
+
+        // 5. Generic notification bill merges cleanly into "^善^"
+        val notifGeneric = Bill(
+            id = 88L,
+            type = BillType.EXPENSE,
+            amountCent = 1L,
+            merchant = "微信支付",
+            category = "购物",
+            payMethod = "微信支付",
+            source = BillSource.NOTIFICATION,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_544_519_000L
+        )
+        val merged = BillDeduplicator.mergeIfDuplicate(parsedOccluded, listOf(notifGeneric))
+        assertNotNull(merged)
+        assertEquals(88L, merged!!.id)
+        assertEquals("^善^", merged.merchant)
+        assertEquals("购物", merged.category)
+        assertEquals("微信支付", merged.payMethod)
+    }
+
+    @Test
+    fun notificationForegroundEnrichmentCoversQrMerchantAndRejectsChatListAndMismatch() {
+        // 1. Personal QR page enriches generic WeChat notification directly to "^善^"
+        val personalQrOcr = "20:11  日\n^善^(**善)\n0.01\n完成"
+        val fgPersonal = LiveScreenBillParser.parseForegroundEnrichmentBill(
+            text = personalQrOcr,
+            sourceApp = "com.tencent.mm",
+            expectedAmountCent = 1L,
+            expectedType = BillType.EXPENSE,
+            occurredAt = 1_798_546_297_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(fgPersonal)
+        assertEquals("^善^", fgPersonal!!.merchant)
+        assertEquals(1L, fgPersonal.amountCent)
+
+        // 2. Merchant payment-code scanned page (even if "支付成功" is occluded) enriches merchant & category
+        val merchantCodeScanned = "小霞包点\n¥ 3.00\n完成"
+        val fgMerchant = LiveScreenBillParser.parseForegroundEnrichmentBill(
+            text = merchantCodeScanned,
+            sourceApp = "com.tencent.mm",
+            expectedAmountCent = 300L,
+            expectedType = BillType.EXPENSE,
+            occurredAt = 1_798_546_297_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(fgMerchant)
+        assertEquals("小霞包点", fgMerchant!!.merchant)
+        assertEquals(300L, fgMerchant.amountCent)
+
+        // Merging generic notification with foreground enrichment upgrades merchant and keeps precise timestamp/payMethod
+        val genericNotif = Bill(
+            type = BillType.EXPENSE,
+            amountCent = 300L,
+            merchant = "微信支付",
+            category = "购物",
+            payMethod = "微信支付",
+            source = BillSource.NOTIFICATION,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_546_297_111L,
+            rawText = "微信支付凭证 使用储蓄卡支付¥3.00"
+        )
+        val combined = BillPipeline.mergeNotificationWithForeground(
+            genericNotif,
+            fgMerchant.copy(category = "餐饮")
+        )
+        assertEquals("小霞包点", combined.merchant)
+        assertEquals("餐饮", combined.category)
+        assertEquals("微信支付", combined.payMethod)
+        assertEquals(1_798_546_297_111L, combined.occurredAt)
+        assertEquals(BillSource.ACCESSIBILITY, combined.source)
+
+        // 3. Amount mismatch MUST be rejected so stale screens never pollute a new notification
+        assertNull(
+            LiveScreenBillParser.parseForegroundEnrichmentBill(
+                text = personalQrOcr,
+                sourceApp = "com.tencent.mm",
+                expectedAmountCent = 500L,
+                expectedType = BillType.EXPENSE,
+                occurredAt = 1_798_546_297_000L,
+                ruleLookup = { null }
+            )
+        )
+
+        // 4. WeChat main chat list screenshot with preview snippet must not be treated as a bill
+        val chatListShot = """
+            20:11
+            微信(10)
+            黄文宇: [动画表情]
+            微信支付
+            微信支付凭证 0.01
+        """.trimIndent()
+        assertFalse(LocalRegexParser.looksLikeBillText(chatListShot, fromScreenshot = true))
+
+        // 5. Floating banner subtitle shows payMethod + concrete payee when available, without duplicating generic payMethod
+        assertEquals("微信支付 · ^善^", com.example.snapledger.notification.BillFloatingBanner.formatBannerSubtitle("微信支付", "^善^"))
+        assertEquals("支付宝 · 麦当劳", com.example.snapledger.notification.BillFloatingBanner.formatBannerSubtitle("支付宝", "麦当劳"))
+        assertEquals("微信支付", com.example.snapledger.notification.BillFloatingBanner.formatBannerSubtitle("微信支付", "微信支付"))
+        assertEquals("支付宝", com.example.snapledger.notification.BillFloatingBanner.formatBannerSubtitle("支付宝", "自动记账"))
+        assertEquals("麦当劳", com.example.snapledger.notification.BillFloatingBanner.formatBannerSubtitle("", "麦当劳"))
+
+        // Redesigned banner layout ("购物 -¥0.01" + "微信支付 · ^善^ 撤销" / "微信支付 撤销") is cleanly stripped
+        val newBannerWithPayee = """
+            支出 收入
+            购物 -¥0.01
+            微信支付 · ^善^ 撤销
+            鸡柳大人
+            -22.80
+            交易成功
+        """.trimIndent()
+        val strippedNewBanner = LocalRegexParser.stripSelfBannerLines(newBannerWithPayee)
+        assertFalse(strippedNewBanner.contains("0.01"))
+        assertEquals(2280L, LocalRegexParser.extractAmountCent(strippedNewBanner))
+
+        val newBannerPayOnly = """
+            支出 收入
+            购物 -¥0.01
+            微信支付 撤销
+            鸡柳大人
+            -22.80
+            交易成功
+        """.trimIndent()
+        val strippedPayOnly = LocalRegexParser.stripSelfBannerLines(newBannerPayOnly)
+        assertFalse(strippedPayOnly.contains("0.01"))
+        assertEquals(2280L, LocalRegexParser.extractAmountCent(strippedPayOnly))
+
+        // 6. Window-level non-payment guard blocks ChattingMainUI/LauncherUI while LuckyMoneyNewDetailUI triggers capture
+        assertTrue(LiveScreenBillParser.isNonPaymentWindow("com.tencent.mm.ui.chatting.variants.ChattingMainUI"))
+        assertTrue(LiveScreenBillParser.isNonPaymentWindow("com.tencent.mm.ui.LauncherUI"))
+        assertFalse(LiveScreenBillParser.isNonPaymentWindow("com.tencent.mm.framework.app.UIPageFragmentActivity"))
+        assertTrue(LiveScreenBillParser.isDedicatedPaymentResultWindow("com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyNewDetailUI"))
+        assertTrue(LiveScreenBillParser.hasPaymentCompletionHint("", "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyNewDetailUI"))
+
+        // Received WeChat red packet (live OCR and screenshot) records as INCOME under "其它收入"
+        val receivedRedPacketOcr = """
+            20:34
+            青山入我怀的红包
+            恭喜发财,大吉大利
+            0.01.
+            已存入零钱,可直接提现〉
+            回复表情到聊天
+        """.trimIndent()
+        assertTrue(LocalRegexParser.looksLikeBillText(receivedRedPacketOcr, fromScreenshot = true))
+        val liveRedPacket = LiveScreenBillParser.parseLiveScreenBill(
+            text = receivedRedPacketOcr,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_547_644_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(liveRedPacket)
+        assertEquals(BillType.INCOME, liveRedPacket!!.type)
+        assertEquals(1L, liveRedPacket.amountCent)
+        assertEquals("微信红包", liveRedPacket.merchant)
+        assertEquals("其它收入", liveRedPacket.category)
+
+        val shotRedPacket = LocalRegexParser.parseFallbackDraft(
+            text = receivedRedPacketOcr,
+            source = BillSource.SCREENSHOT,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_547_645_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(shotRedPacket)
+        assertEquals(BillType.INCOME, shotRedPacket!!.type)
+        assertEquals(1L, shotRedPacket.amountCent)
+        assertEquals("微信红包", shotRedPacket.merchant)
+        assertEquals("其它收入", shotRedPacket.category)
+
+        // 7. Outgoing P2P transfer ("待 xxx 确认收款") is strictly EXPENSE and unified as "微信转账" (no OCR nickname)
+        val outgoingTransfer = "待 ^善^ 确认收款\n¥ 0.01\n完成"
+        assertTrue(LiveScreenBillParser.isWechatNotificationlessScreen(outgoingTransfer))
+        assertTrue(LiveScreenBillParser.isWechatTransferCashierWindow("com.tencent.mm.plugin.remittance.ui.RemittanceUI"))
+        assertTrue(LiveScreenBillParser.isWechatTransferResultWindow("com.tencent.mm.framework.app.UIPageFragmentActivity"))
+        assertFalse(LiveScreenBillParser.isWechatTransferResultWindow("com.tencent.mm.ui.widget.dialog.k2"))
+        assertTrue(LiveScreenBillParser.isWechatReceivedResultWindow("com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI"))
+        assertFalse(LiveScreenBillParser.isWechatNotificationlessScreen("支付成功\n^善^（**善）\n¥ 0.01\n完成"))
+        val parsedOutgoing = LiveScreenBillParser.parseLiveScreenBill(
+            text = outgoingTransfer,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_548_505_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(parsedOutgoing)
+        assertEquals(BillType.EXPENSE, parsedOutgoing!!.type)
+        assertEquals(1L, parsedOutgoing.amountCent)
+        assertEquals("微信转账", parsedOutgoing.merchant)
+
+        val receivedTransferScreen = """
+            20:49
+            你已收款，资金已存入零钱
+            ¥ 0.01
+            零钱余额
+            转账时间  2026年12月29日 20:48:25
+            收款时间  2026年12月29日 20:49:05
+            账单详情
+        """.trimIndent()
+        val zone = java.time.ZoneId.systemDefault()
+        val receivedTs = java.time.LocalDateTime.of(2026, 12, 29, 20, 49, 5).atZone(zone).toInstant().toEpochMilli()
+        assertTrue(LiveScreenBillParser.isDedicatedPaymentResultWindow("com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI"))
+        assertTrue(LiveScreenBillParser.hasPaymentCompletionHint("", "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI"))
+        assertTrue(LiveScreenBillParser.isLivePaymentResultScreen(receivedTransferScreen))
+        val parsedReceivedLive = LiveScreenBillParser.parseLiveScreenBill(
+            text = receivedTransferScreen,
+            sourceApp = "com.tencent.mm",
+            occurredAt = receivedTs + 2_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(parsedReceivedLive)
+        assertEquals(BillType.INCOME, parsedReceivedLive!!.type)
+        assertEquals(1L, parsedReceivedLive.amountCent)
+        assertEquals("微信转账收款", parsedReceivedLive.merchant)
+        assertEquals("其它收入", parsedReceivedLive.category)
+        assertEquals(receivedTs, parsedReceivedLive.occurredAt)
+
+        // Opening an old received-transfer page (>3 minutes later) must not trigger duplicate live recording
+        assertNull(
+            LiveScreenBillParser.parseLiveScreenBill(
+                text = receivedTransferScreen,
+                sourceApp = "com.tencent.mm",
+                occurredAt = receivedTs + 600_000L,
+                ruleLookup = { null }
+            )
+        )
+
+        // Manual screenshot of the same received-transfer screen still records INCOME accurately
+        val parsedReceivedShot = LocalRegexParser.parseFallbackDraft(
+            text = receivedTransferScreen,
+            source = BillSource.SCREENSHOT,
+            sourceApp = "com.tencent.mm",
+            occurredAt = receivedTs + 600_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(parsedReceivedShot)
+        assertEquals(BillType.INCOME, parsedReceivedShot!!.type)
+        assertEquals(1L, parsedReceivedShot.amountCent)
+        assertEquals("微信转账收款", parsedReceivedShot.merchant)
+        assertEquals("其它收入", parsedReceivedShot.category)
+
+        // Real ML Kit OCR samples where "已" is misread as "己" and trailing "钱" is truncated
+        val ocrTypoReceived1 = """
+            22:31
+            你己收款,资金已存入零钱
+            0.01
+            零线余額
+            转账时间  2026年12月29日 22:31:36
+            收款时间  2026年12月29日 22:31:50
+            账单详情
+        """.trimIndent()
+        val typoTs = java.time.LocalDateTime.of(2026, 12, 29, 22, 31, 50).atZone(zone).toInstant().toEpochMilli()
+        assertTrue(LiveScreenBillParser.isLivePaymentResultScreen(ocrTypoReceived1))
+        val parsedTypo1 = LiveScreenBillParser.parseLiveScreenBill(
+            text = ocrTypoReceived1,
+            sourceApp = "com.tencent.mm",
+            occurredAt = typoTs + 1_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(parsedTypo1)
+        assertEquals(BillType.INCOME, parsedTypo1!!.type)
+        assertEquals(1L, parsedTypo1.amountCent)
+        assertEquals("微信转账收款", parsedTypo1.merchant)
+        assertEquals("其它收入", parsedTypo1.category)
+
+        val ocrTypoReceived2 = """
+            你己收款,资金己存入零  |账单详
+            0.01
+            转账时间  2026年12月29日22:31:36
+            收款时间  2026年12月29日22:31:50
+        """.trimIndent()
+        assertTrue(LiveScreenBillParser.isLivePaymentResultScreen(ocrTypoReceived2))
+        val parsedTypo2 = LiveScreenBillParser.parseLiveScreenBill(
+            text = ocrTypoReceived2,
+            sourceApp = "com.tencent.mm",
+            occurredAt = typoTs + 1_000L,
+            ruleLookup = { null }
+        )
+        assertEquals(BillType.INCOME, parsedTypo2?.type)
+        assertEquals("微信转账收款", parsedTypo2?.merchant)
+        assertEquals("其它收入", parsedTypo2?.category)
+
+        // Red packet with "己存入零钱" OCR typo also parses as INCOME
+        val ocrTypoRedPacket = "青山入我怀的红包\n0.01\n己存入零钱,可直接提现"
+        assertTrue(LocalRegexParser.looksLikeBillText(ocrTypoRedPacket, fromScreenshot = true))
+        val parsedTypoRp = LiveScreenBillParser.parseLiveScreenBill(
+            text = ocrTypoRedPacket,
+            sourceApp = "com.tencent.mm",
+            occurredAt = typoTs + 1_000L,
+            ruleLookup = { null }
+        )
+        assertEquals(BillType.INCOME, parsedTypoRp?.type)
+        assertEquals("微信红包", parsedTypoRp?.merchant)
+        assertEquals("其它收入", parsedTypoRp?.category)
     }
 }

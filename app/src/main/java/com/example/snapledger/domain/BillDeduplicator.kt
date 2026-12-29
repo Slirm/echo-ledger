@@ -6,10 +6,21 @@ import com.example.snapledger.data.LedgerDb
 import com.example.snapledger.data.isFallbackCategory
 import kotlin.math.abs
 
+enum class UpsertAction {
+    INSERTED,
+    ENRICHED,
+    UNCHANGED
+}
+
 data class UpsertResult(
     val bill: Bill,
     val merged: Boolean,
-    val exactDuplicate: Boolean = false
+    val exactDuplicate: Boolean = false,
+    val action: UpsertAction = when {
+        !merged -> UpsertAction.INSERTED
+        exactDuplicate -> UpsertAction.UNCHANGED
+        else -> UpsertAction.ENRICHED
+    }
 )
 
 object BillDeduplicator {
@@ -267,7 +278,7 @@ object BillDeduplicator {
                     platformTag = draft.platformTag.ifBlank { incoming.platformTag }
                 )
                 db.updateBill(updated)
-                return UpsertResult(updated, merged = true)
+                return UpsertResult(updated, merged = true, exactDuplicate = false, action = UpsertAction.INSERTED)
             }
         }
 
@@ -282,7 +293,12 @@ object BillDeduplicator {
                     merged.amountCent == existingByTx.amountCent &&
                     !existingByTx.isDraft
                 db.updateBill(merged)
-                return UpsertResult(merged, merged = true, exactDuplicate = unchanged)
+                return UpsertResult(
+                    merged,
+                    merged = true,
+                    exactDuplicate = unchanged,
+                    action = if (unchanged) UpsertAction.UNCHANGED else UpsertAction.ENRICHED
+                )
             }
         }
 
@@ -301,10 +317,15 @@ object BillDeduplicator {
                 merged.category == existing.category &&
                 !existing.isDraft
             db.updateBill(merged)
-            UpsertResult(merged, merged = true, exactDuplicate = unchanged)
+            UpsertResult(
+                merged,
+                merged = true,
+                exactDuplicate = unchanged,
+                action = if (unchanged) UpsertAction.UNCHANGED else UpsertAction.ENRICHED
+            )
         } else {
             val id = db.insertBill(incoming)
-            UpsertResult(incoming.copy(id = id), merged = false)
+            UpsertResult(incoming.copy(id = id), merged = false, exactDuplicate = false, action = UpsertAction.INSERTED)
         }
     }
 

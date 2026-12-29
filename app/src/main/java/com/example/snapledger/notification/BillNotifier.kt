@@ -70,12 +70,9 @@ object BillNotifier {
 
         val notifId = 1000 + (bill.id % 1_000_000L).toInt()
         val sign = if (bill.type == BillType.EXPENSE) "-" else "+"
-        val merchantOrType = bill.merchant.ifBlank { if (bill.type == BillType.EXPENSE) "支出" else "收入" }
-        val title = "$merchantOrType  ${sign}¥${formatCent(bill.amountCent)}"
-        val detail = listOfNotNull(
-            bill.category.takeIf { it.isNotBlank() },
-            bill.payMethod.takeIf { it.isNotBlank() }
-        ).joinToString(" · ")
+        val categoryOrType = bill.category.ifBlank { if (bill.type == BillType.EXPENSE) "支出" else "收入" }
+        val title = "$categoryOrType  ${sign}¥${formatCent(bill.amountCent)}"
+        val detail = BillFloatingBanner.formatBannerSubtitle(bill.payMethod, bill.merchant)
 
         val undoIntent = Intent(context, BillActionReceiver::class.java).apply {
             action = ACTION_UNDO_BILL

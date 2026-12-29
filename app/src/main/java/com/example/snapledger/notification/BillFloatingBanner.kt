@@ -45,6 +45,8 @@ import com.example.snapledger.SnapLedgerApp
 import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillType
 import com.example.snapledger.data.formatCent
+import com.example.snapledger.domain.BannerOverlayZone
+import com.example.snapledger.domain.LocalRegexParser
 import com.example.snapledger.ui.categoryAccentColor
 import com.example.snapledger.ui.categoryIcon
 import com.example.snapledger.ui.categoryVisualStyle
@@ -64,6 +66,9 @@ class BillFloatingBanner(private val service: AccessibilityService) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var currentDialog: Dialog? = null
     private var currentCard: View? = null
+    @Volatile
+    private var activeBannerBillId: Long = 0L
+    private var activeBannerUpdater: ((Bill) -> Unit)? = null
     private var autoDismissRunnable: Runnable? = null
     private var progressAnimator: ValueAnimator? = null
 
@@ -73,6 +78,28 @@ class BillFloatingBanner(private val service: AccessibilityService) {
             return true
         }
         return showOnMainThread(bill, merged)
+    }
+
+    /**
+     * Silently updates the currently visible floating banner in place when the same bill
+     * is enriched (e.g. notification fallback "微信支付" upgraded to "^善^" moments later).
+     * Does not re-animate, vibrate, play sound, or reset the countdown.
+     */
+    fun updateIfShowing(bill: Bill): Boolean {
+        if (bill.id <= 0L) return false
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { updateIfShowingOnMainThread(bill) }
+            return activeBannerBillId == bill.id && currentDialog != null
+        }
+        return updateIfShowingOnMainThread(bill)
+    }
+
+    private fun updateIfShowingOnMainThread(bill: Bill): Boolean {
+        val dlg = currentDialog ?: return false
+        if (!dlg.isShowing || activeBannerBillId != bill.id) return false
+        val updater = activeBannerUpdater ?: return false
+        updater(bill)
+        return true
     }
 
     fun dismissImmediate() {
@@ -226,7 +253,7 @@ class BillFloatingBanner(private val service: AccessibilityService) {
             row1.addView(iconContainer, LinearLayout.LayoutParams(dp(38), dp(38)))
 
             val titleView = TextView(service).apply {
-                text = activeBill.merchant.ifBlank { "记账提醒" }
+                text = activeBill.category.ifBlank { "记账提醒" }
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 setTextColor(Color.parseColor("#111827"))
@@ -277,7 +304,7 @@ class BillFloatingBanner(private val service: AccessibilityService) {
             }
 
             val subtitleView = TextView(service).apply {
-                text = buildSubtitle(activeBill.category, activeBill.payMethod)
+                text = buildSubtitle(activeBill.payMethod, activeBill.merchant)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTextColor(Color.parseColor("#4B5563"))
                 maxLines = 1
@@ -344,6 +371,8 @@ class BillFloatingBanner(private val service: AccessibilityService) {
                 styleToggleTab(expenseTab, isExpense)
                 styleToggleTab(incomeTab, !isExpense)
 
+                titleView.text = activeBill.category.ifBlank { "记账提醒" }
+
                 val sign = if (isExpense) "-" else "+"
                 val amountColor = if (isExpense) {
                     Color.parseColor("#111827")
@@ -353,7 +382,7 @@ class BillFloatingBanner(private val service: AccessibilityService) {
                 amountView.text = "${sign}¥${formatCent(activeBill.amountCent)}"
                 amountView.setTextColor(amountColor)
 
-                // Scheme C: soft glassy squircle + crisp white highlight rim + two-color Solar Duotone icon
+                // Clean borderless squircle without white stroke or elevation halo on frosted glass
                 val style = categoryVisualStyle(activeBill.category)
                 val squircleRadius = dp(13).toFloat()
                 iconContainer.background = GradientDrawable(
@@ -365,13 +394,14 @@ class BillFloatingBanner(private val service: AccessibilityService) {
                 ).apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = squircleRadius
-                    setStroke(dp(1), Color.parseColor("#E6FFFFFF"))
                 }
-                iconContainer.elevation = dp(2.5f).toFloat()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    iconContainer.outlineAmbientShadowColor = withAlpha(style.primary.toArgb(), 0.14f)
-                    iconContainer.outlineSpotShadowColor = withAlpha(style.primary.toArgb(), 0.22f)
+                iconContainer.outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, squircleRadius)
+                    }
                 }
+                iconContainer.clipToOutline = true
+                iconContainer.elevation = 0f
                 val vector = categoryIcon(activeBill.category, activeBill.merchant)
                 iconView.setImageDrawable(
                     ComposeVectorDrawable(
@@ -381,7 +411,7 @@ class BillFloatingBanner(private val service: AccessibilityService) {
                     )
                 )
 
-                subtitleView.text = buildSubtitle(activeBill.category, activeBill.payMethod)
+                subtitleView.text = buildSubtitle(activeBill.payMethod, activeBill.merchant)
             }
 
             fun switchType(targetType: BillType) {
@@ -483,9 +513,34 @@ class BillFloatingBanner(private val service: AccessibilityService) {
 
             card.alpha = 0.25f
             card.translationY = -dp(12).toFloat()
+            val estimatedTopRatio = (dialog.window?.attributes?.y ?: (getStatusBarHeight(service) + dp(8)))
+                .toFloat() / service.resources.displayMetrics.heightPixels.coerceAtLeast(1)
+            val estimatedBottomRatio = (
+                (dialog.window?.attributes?.y ?: (getStatusBarHeight(service) + dp(8))) + dp(148)
+                ).toFloat() / service.resources.displayMetrics.heightPixels.coerceAtLeast(1)
+            val shownAtMs = System.currentTimeMillis()
+            recordBannerShown(
+                topRatio = estimatedTopRatio.coerceIn(0f, 0.16f),
+                bottomRatio = estimatedBottomRatio.coerceIn(0.08f, 0.36f),
+                shownAtMs = shownAtMs
+            )
             dialog.show()
             currentDialog = dialog
             currentCard = card
+            activeBannerBillId = bill.id
+            activeBannerUpdater = { updated ->
+                activeBill = updated
+                renderBillState()
+            }
+            card.post {
+                if (currentDialog !== dialog || card.height <= 0) return@post
+                val screenH = service.resources.displayMetrics.heightPixels.coerceAtLeast(1)
+                val loc = IntArray(2)
+                card.getLocationOnScreen(loc)
+                val exactTop = (loc[1] / screenH.toFloat()).coerceIn(0f, 0.20f)
+                val exactBottom = ((loc[1] + card.height) / screenH.toFloat()).coerceIn(exactTop + 0.05f, 0.36f)
+                updateBannerBounds(shownAtMs, exactTop, exactBottom)
+            }
 
             card.animate()
                 .alpha(1f)
@@ -552,14 +607,14 @@ class BillFloatingBanner(private val service: AccessibilityService) {
         val dlg = currentDialog ?: return
         currentDialog = null
         currentCard = null
+        activeBannerBillId = 0L
+        activeBannerUpdater = null
+        recordBannerDismissed()
         runCatching { dlg.dismiss() }
     }
 
-    private fun buildSubtitle(category: String, payMethod: String): String =
-        listOfNotNull(
-            category.takeIf { it.isNotBlank() },
-            payMethod.takeIf { it.isNotBlank() }
-        ).joinToString(" · ")
+    private fun buildSubtitle(payMethod: String, merchant: String): String =
+        formatBannerSubtitle(payMethod, merchant)
 
     private fun dp(value: Int): Int =
         (value * service.resources.displayMetrics.density).roundToInt()
@@ -661,6 +716,71 @@ class BillFloatingBanner(private val service: AccessibilityService) {
     }
 
     companion object {
+        private const val RECENT_DISMISS_GRACE_MS = 3_500L
+        private const val VISIBLE_MAX_AGE_MS = 12_000L
+
+        private data class BannerOverlayState(
+            val zone: BannerOverlayZone,
+            val shownAtMs: Long,
+            val dismissedAtMs: Long,
+            val isVisible: Boolean
+        )
+
+        @Volatile
+        private var lastOverlayState: BannerOverlayState? = null
+
+        private fun recordBannerShown(topRatio: Float, bottomRatio: Float, shownAtMs: Long) {
+            lastOverlayState = BannerOverlayState(
+                zone = BannerOverlayZone(topRatio, bottomRatio),
+                shownAtMs = shownAtMs,
+                dismissedAtMs = 0L,
+                isVisible = true
+            )
+        }
+
+        private fun updateBannerBounds(shownAtMs: Long, topRatio: Float, bottomRatio: Float) {
+            val current = lastOverlayState ?: return
+            if (current.shownAtMs == shownAtMs && current.isVisible) {
+                lastOverlayState = current.copy(zone = BannerOverlayZone(topRatio, bottomRatio))
+            }
+        }
+
+        private fun recordBannerDismissed() {
+            val current = lastOverlayState ?: return
+            if (current.isVisible) {
+                lastOverlayState = current.copy(
+                    dismissedAtMs = System.currentTimeMillis(),
+                    isVisible = false
+                )
+            }
+        }
+
+        /**
+         * Returns the screen Y-ratio band of the currently visible or recently dismissed
+         * SnapLedger floating banner (including a 1.5s lead buffer for second-precision MediaStore timestamps).
+         */
+        fun activeOverlayZone(atMs: Long = System.currentTimeMillis()): BannerOverlayZone? {
+            val state = lastOverlayState ?: return null
+            if (atMs < state.shownAtMs - 1_500L) return null
+            return if (state.isVisible) {
+                if (atMs - state.shownAtMs <= VISIBLE_MAX_AGE_MS) state.zone else null
+            } else {
+                if (atMs <= state.dismissedAtMs + RECENT_DISMISS_GRACE_MS) state.zone else null
+            }
+        }
+
+        internal fun formatBannerSubtitle(payMethod: String, merchant: String): String {
+            val cleanPay = payMethod.trim()
+            val cleanMerchant = LocalRegexParser.stripLeadingPlatformPrefix(merchant).trim()
+            val concretePayee = cleanMerchant.takeIf {
+                it.isNotEmpty() && !LocalRegexParser.isGenericPaymentTitle(it, cleanPay)
+            }
+            return listOfNotNull(
+                cleanPay.takeIf { it.isNotEmpty() },
+                concretePayee
+            ).joinToString(" · ")
+        }
+
         fun categoryColorArgb(category: String): Int =
             categoryAccentColor(category).toArgb()
 

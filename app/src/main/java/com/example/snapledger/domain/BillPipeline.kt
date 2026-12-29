@@ -4,17 +4,29 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import com.example.snapledger.SnapLedgerApp
+import com.example.snapledger.collector.PaymentAccessibilityService
 import com.example.snapledger.data.AppSettings
 import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillSource
 import com.example.snapledger.data.LedgerDb
 import com.example.snapledger.data.PendingTask
+import com.example.snapledger.data.isFallbackCategory
+import com.example.snapledger.notification.BillFloatingBanner
 import com.example.snapledger.notification.BillNotifier
 import com.example.snapledger.worker.AiParseWorker
+import kotlinx.coroutines.delay
 
 import kotlin.math.abs
 
+sealed class ForegroundEnrichResult {
+    data class Enriched(val bill: Bill) : ForegroundEnrichResult()
+    data class Ignored(val keyword: String) : ForegroundEnrichResult()
+    data object Unavailable : ForegroundEnrichResult()
+}
+
 object BillPipeline {
+    private const val INSTANT_SCREENSHOT_WINDOW_MS = 5_000L
+    private const val INSTANT_SCREENSHOT_INFLIGHT_TIMEOUT_MS = 4_000L
 
     @Volatile
     private var lastInstantScreenshotTriggerMs: Long = 0L
@@ -22,21 +34,57 @@ object BillPipeline {
     @Volatile
     private var lastInstantScreenshotSuccessMs: Long = 0L
 
+    @Volatile
+    private var lastInstantScreenshotInFlight: Boolean = false
+
+    @Volatile
+    private var lastInstantScreenshotStartedWallMs: Long = 0L
+
     fun markInstantScreenshotStarted(triggerAtMs: Long) {
         lastInstantScreenshotTriggerMs = triggerAtMs
+        lastInstantScreenshotSuccessMs = 0L
+        lastInstantScreenshotInFlight = true
+        lastInstantScreenshotStartedWallMs = System.currentTimeMillis()
     }
 
     fun markInstantScreenshotSucceeded(triggerAtMs: Long) {
-        if (triggerAtMs >= lastInstantScreenshotTriggerMs) {
+        if (triggerAtMs == lastInstantScreenshotTriggerMs) {
             lastInstantScreenshotSuccessMs = triggerAtMs
+            lastInstantScreenshotInFlight = false
+        }
+    }
+
+    fun markInstantScreenshotFinished(triggerAtMs: Long) {
+        if (triggerAtMs == lastInstantScreenshotTriggerMs) {
+            lastInstantScreenshotInFlight = false
         }
     }
 
     fun wasInstantScreenshotAlreadyHandled(dateAddedSec: Long): Boolean {
         val triggerMs = lastInstantScreenshotTriggerMs
         val successMs = lastInstantScreenshotSuccessMs
-        if (triggerMs <= 0L || successMs < triggerMs) return false
-        return abs(dateAddedSec * 1000L - triggerMs) <= 2_000L
+        if (triggerMs <= 0L || successMs != triggerMs) return false
+        return abs(dateAddedSec * 1000L - triggerMs) <= INSTANT_SCREENSHOT_WINDOW_MS
+    }
+
+    /**
+     * Coordinates instant Accessibility screenshot capture with MediaStore's delayed flush observer:
+     * skips immediately if already handled, or waits briefly while an in-flight instant capture finishes
+     * so the same screenshot is never OCR'd twice concurrently.
+     */
+    suspend fun shouldSkipForInstantScreenshot(dateAddedSec: Long, maxWaitMs: Long = 1_500L): Boolean {
+        if (wasInstantScreenshotAlreadyHandled(dateAddedSec)) return true
+        val fileMs = dateAddedSec * 1000L
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (lastInstantScreenshotInFlight &&
+            abs(fileMs - lastInstantScreenshotTriggerMs) <= INSTANT_SCREENSHOT_WINDOW_MS &&
+            System.currentTimeMillis() - lastInstantScreenshotStartedWallMs <= INSTANT_SCREENSHOT_INFLIGHT_TIMEOUT_MS
+        ) {
+            if (wasInstantScreenshotAlreadyHandled(dateAddedSec)) return true
+            if (System.currentTimeMillis() >= deadline) break
+            delay(60L)
+        }
+        return wasInstantScreenshotAlreadyHandled(dateAddedSec)
     }
 
     private fun matchIgnored(rawText: String, settings: AppSettings): String? =
@@ -54,8 +102,11 @@ object BillPipeline {
 
     private fun saveImmediateAndNotify(context: Context, db: LedgerDb, bill: Bill): UpsertResult {
         val res = BillDeduplicator.upsert(db, bill)
-        if (!res.exactDuplicate) {
-            BillNotifier.showBillSaved(context, res.bill, res.merged)
+        when (res.action) {
+            UpsertAction.INSERTED -> BillNotifier.showBillSaved(context, res.bill, res.merged)
+            // Silently refresh in place only if the same bill's banner is still on screen; never re-pop or buzz
+            UpsertAction.ENRICHED -> PaymentAccessibilityService.updateFloatingBannerIfShowing(res.bill)
+            UpsertAction.UNCHANGED -> Unit
         }
         return res
     }
@@ -75,7 +126,7 @@ object BillPipeline {
     ): Boolean {
         val draftId = if (draftBill != null) {
             val res = BillDeduplicator.upsert(db, draftBill.copy(isDraft = true))
-            if (res.exactDuplicate) return false
+            if (res.action == UpsertAction.UNCHANGED) return false
             res.bill.id
         } else null
 
@@ -120,7 +171,8 @@ object BillPipeline {
         rawText: String,
         sourceApp: String,
         occurredAt: Long = System.currentTimeMillis(),
-        allowGenericMerchant: Boolean = true
+        allowGenericMerchant: Boolean = true,
+        allowMaskedCompletion: Boolean = false
     ): Boolean {
         val settings = SnapLedgerApp.settings.current()
         val ignoredKw = matchIgnored(rawText, settings)
@@ -130,8 +182,13 @@ object BillPipeline {
         }
 
         val db = SnapLedgerApp.db
-        val bill = LiveScreenBillParser.parseLiveScreenBill(rawText, sourceApp, occurredAt, db::getMerchantRule)
-            ?: return false
+        val bill = LiveScreenBillParser.parseLiveScreenBill(
+            text = rawText,
+            sourceApp = sourceApp,
+            occurredAt = occurredAt,
+            ruleLookup = db::getMerchantRule,
+            allowMaskedCompletion = allowMaskedCompletion
+        ) ?: return false
         val concrete = hasConcreteMerchant(bill)
         if (!concrete && !allowGenericMerchant) return false
 
@@ -143,7 +200,26 @@ object BillPipeline {
         return true
     }
 
-    fun processNotificationText(
+    internal fun mergeNotificationWithForeground(notifBill: Bill, fgBill: Bill): Bill {
+        val mergedCategory = when {
+            !isFallbackCategory(fgBill.category) && fgBill.category != "购物" -> fgBill.category
+            !isFallbackCategory(notifBill.category) && notifBill.category != "购物" -> notifBill.category
+            !isFallbackCategory(fgBill.category) -> fgBill.category
+            else -> notifBill.category
+        }
+        return notifBill.copy(
+            merchant = fgBill.merchant,
+            summary = fgBill.summary.ifBlank { notifBill.summary },
+            category = mergedCategory,
+            payMethod = notifBill.payMethod.ifBlank { fgBill.payMethod },
+            source = BillSource.ACCESSIBILITY,
+            rawText = fgBill.rawText.ifBlank { notifBill.rawText },
+            isDraft = false,
+            platformTag = fgBill.platformTag.ifBlank { notifBill.platformTag }
+        )
+    }
+
+    suspend fun processNotificationText(
         context: Context,
         rawText: String,
         sourceApp: String,
@@ -161,9 +237,45 @@ object BillPipeline {
         val db = SnapLedgerApp.db
         val localBill = LocalRegexParser.parseNotification(rawText, sourceApp, occurredAt, db::getMerchantRule)
 
+        // For generic payment notifications (e.g. "微信支付" / "支付宝") while the user is actively viewing
+        // that payment app, do a fast Accessibility-node lookup only (~10-30ms). If nodes are hidden,
+        // skip slow OCR so the floating banner still pops up instantaneously.
+        if (localBill != null &&
+            !hasConcreteMerchant(localBill) &&
+            sourceApp in PaymentAccessibilityService.MONITORED_PACKAGES
+        ) {
+            when (
+                val fg = PaymentAccessibilityService.enrichGenericNotificationFromForeground(
+                    expectedPkg = sourceApp,
+                    expectedAmountCent = localBill.amountCent,
+                    expectedType = localBill.type,
+                    occurredAt = localBill.occurredAt
+                )
+            ) {
+                is ForegroundEnrichResult.Ignored -> {
+                    Log.d("SnapLedgerIgnore", "Notification ignored via foreground keyword=${fg.keyword}")
+                    return "命中忽略规则「${fg.keyword}」，已跳过"
+                }
+                is ForegroundEnrichResult.Enriched -> {
+                    val enrichedBill = mergeNotificationWithForeground(localBill, fg.bill)
+                    val res = saveImmediateAndNotify(context, db, enrichedBill)
+                    return when (res.action) {
+                        UpsertAction.INSERTED -> "已自动记账"
+                        UpsertAction.ENRICHED -> "已静默补全已有账单"
+                        UpsertAction.UNCHANGED -> "检测到重复账单，已自动排重"
+                    }
+                }
+                ForegroundEnrichResult.Unavailable -> Unit
+            }
+        }
+
         if (localBill != null && (settings.apiKey.isBlank() || hasConcreteMerchant(localBill))) {
             val res = saveImmediateAndNotify(context, db, localBill)
-            return if (res.exactDuplicate) "检测到重复账单，已自动排重" else "已自动记账"
+            return when (res.action) {
+                UpsertAction.INSERTED -> "已自动记账"
+                UpsertAction.ENRICHED -> "已静默补全已有账单"
+                UpsertAction.UNCHANGED -> "检测到重复账单，已自动排重"
+            }
         }
         if (settings.apiKey.isNotBlank()) {
             val queued = queueForAi(context, db, rawText, BillSource.NOTIFICATION, sourceApp, occurredAt, localBill)
@@ -188,7 +300,13 @@ object BillPipeline {
             Log.d("SnapLedgerIgnore", "Image ignored by keyword=$ignoredKw")
             return true to "命中忽略规则「$ignoredKw」，已跳过"
         }
-        if (!LocalRegexParser.looksLikeBillText(rawText, fromScreenshot = source == BillSource.SCREENSHOT)) {
+        val isMaskedQrScreenshot = source == BillSource.SCREENSHOT &&
+            LiveScreenBillParser.isMaskedPayeeCompletionScreen(rawText)
+        if (!isMaskedQrScreenshot && !LocalRegexParser.looksLikeBillText(rawText, fromScreenshot = source == BillSource.SCREENSHOT)) {
+            Log.d(
+                "SnapLedgerOCR",
+                "Skipped non-bill ($source/$sourceAppHint): preview=[${rawText.replace('\n', ' ').take(90)}]"
+            )
             return false to "未检测到账单特征，已静默忽略"
         }
 
@@ -214,9 +332,13 @@ object BillPipeline {
             val res = saveImmediateAndNotify(context, db, finalBill)
             Log.d(
                 "SnapLedgerOCR",
-                "Image bill parsed: amount=${finalBill.amountCent} merchant=${finalBill.merchant} -> saved=${res.bill.merchant} merged=${res.merged} exactDup=${res.exactDuplicate}"
+                "Image bill parsed: amount=${finalBill.amountCent} merchant=${finalBill.merchant} -> saved=${res.bill.merchant} action=${res.action} preview=[${rawText.replace('\n', ' ').take(90)}]"
             )
-            val msg = if (res.exactDuplicate) "检测到同一笔账单，已自动排重" else "已通过本地 OCR 记账"
+            val msg = when (res.action) {
+                UpsertAction.INSERTED -> "已通过本地 OCR 记账"
+                UpsertAction.ENRICHED -> "已静默补全已有账单"
+                UpsertAction.UNCHANGED -> "检测到同一笔账单，已自动排重"
+            }
             return true to msg
         }
 
@@ -232,7 +354,10 @@ object BillPipeline {
         occurredAt: Long = System.currentTimeMillis(),
         sourceAppHint: String = "ocr"
     ): String {
-        val ocrText = runCatching { LocalOcrEngine.recognizeText(context, uri) }
+        val overlayZone = if (source == BillSource.SCREENSHOT) {
+            BillFloatingBanner.activeOverlayZone(occurredAt)
+        } else null
+        val ocrText = runCatching { LocalOcrEngine.recognizeText(context, uri, overlayZone) }
             .onFailure { Log.w("SnapLedgerOCR", "ML Kit OCR failed for $uri", it) }
             .getOrNull()
             .orEmpty()

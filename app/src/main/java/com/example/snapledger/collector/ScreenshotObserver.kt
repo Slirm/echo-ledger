@@ -113,7 +113,7 @@ class ScreenshotObserver(
                         return
                     }
                     markSeen(id)
-                    if (BillPipeline.wasInstantScreenshotAlreadyHandled(row.dateAddedSec)) {
+                    if (BillPipeline.shouldSkipForInstantScreenshot(row.dateAddedSec)) {
                         return
                     }
                     val targetUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)

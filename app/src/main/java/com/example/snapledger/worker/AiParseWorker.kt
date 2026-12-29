@@ -11,6 +11,7 @@ import androidx.work.WorkerParameters
 import com.example.snapledger.SnapLedgerApp
 import com.example.snapledger.data.OpenAiBillClient
 import com.example.snapledger.domain.BillDeduplicator
+import com.example.snapledger.domain.UpsertAction
 import com.example.snapledger.notification.BillNotifier
 
 class AiParseWorker(
@@ -44,7 +45,9 @@ class AiParseWorker(
                     db.deleteTask(task.id)
                     if (bill != null) {
                         val res = BillDeduplicator.upsert(db, bill, replaceDraftId = task.draftBillId)
-                        BillNotifier.showBillSaved(applicationContext, res.bill, res.merged)
+                        if (res.action == UpsertAction.INSERTED) {
+                            BillNotifier.showBillSaved(applicationContext, res.bill, res.merged)
+                        }
                     } else if (task.draftBillId != null) {
                         db.deleteBill(task.draftBillId)
                     }
