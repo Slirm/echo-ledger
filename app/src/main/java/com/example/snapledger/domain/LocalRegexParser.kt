@@ -88,7 +88,10 @@ object LocalRegexParser {
     private val wechatRedPacketTitleRegex = Regex("""([^\s\n]{1,18}?的红包)""")
     private val alipayPeerAccountRegex = Regex("""对方账户\s*[:：]?\s*([^\n]{2,28})""")
 
-    private val receiptNavTokens = setOf("全部账单", "账单详情", "服务", "交易详情")
+    private val receiptNavTokens = setOf(
+        "全部账单", "账单详情", "服务", "交易详情", "交易详惰", "交易详请", "主页", "会员"
+    )
+    private val receiptNavIconNoiseRegex = Regex("""(?<=^|\s)[O0oQ@©®✓✔](?=[\u4e00-\u9fff])""")
     private val receiptTableBoundaryRegex = Regex(
         """^(?:当前状态|支付时间|交易时间|创建时间|转账时间|收款时间|退款时间|付款方式|支付方式|收款方式|商品说明|支付奖励|商户奖励|订单奖励|服务详情|收单机构|清算机构|商户全称|收款方全称|对方账户|转账说明|转账备注|收款方备注|交易单号|商户单号|转账单号|付款单号|商家订单号|交易订单号|订单号|账单服务|交易服务|账单管理|账单分类|标签|备注|为您推荐|计入收支|联系商家)(?:\s|[:：]|$)|^商品(?:\s+|[:：]).+"""
     )
@@ -260,8 +263,9 @@ object LocalRegexParser {
             }
             // Match redesigned frosted banner (even if "·" is dropped or misread by OCR)
             // and fallback system notification banner ("merchant -¥X.XX" / "detail" / "撤销" near top).
-            val isMetaUndo = selfBannerMetaUndoRegex.containsMatchIn(line)
-            val isStandaloneUndoNearTop = i <= 7 && line.startsWith("撤销") && line.length <= 4
+            // Strictly limited to the first 10 lines because our floating banner only lives at the top.
+            val isMetaUndo = i <= 9 && selfBannerMetaUndoRegex.containsMatchIn(line)
+            val isStandaloneUndoNearTop = i <= 9 && line.startsWith("撤销") && line.length <= 4
             if (isMetaUndo || isStandaloneUndoNearTop) {
                 val prevIdx = (i - 1 downTo (i - 3).coerceAtLeast(0))
                     .firstOrNull {
@@ -340,7 +344,7 @@ object LocalRegexParser {
         val actualOccurredAt = extractOccurredAtMillis(text, occurredAt)
         val type = detectType(text)
         val payMethod = detectPayMethod(text, sourceApp)
-        val merchant = extractMerchant(text, sourceApp, fromScreenshot = false) ?: payMethod.ifEmpty { "自动记账" }
+        val merchant = extractMerchant(text, sourceApp, fromScreenshot = false) ?: payChannelOf(payMethod).ifEmpty { "自动记账" }
         val category = inferCategory(merchant, "", text, ruleLookup)
 
         return Bill(
@@ -599,7 +603,8 @@ object LocalRegexParser {
     internal fun isGenericPaymentTitle(merchant: String, payMethod: String = ""): Boolean {
         val m = stripTrailingAmountFromMerchant(merchant)
         if (m.isEmpty()) return true
-        if (payMethod.isNotBlank() && m == payMethod.trim()) return true
+        if (payMethod.isNotBlank() && (m == payMethod.trim() || m == payChannelOf(payMethod))) return true
+        if (detailedPayMethodRegex.matches(m)) return true
         return m in genericPaymentTitles
     }
 
@@ -885,9 +890,54 @@ object LocalRegexParser {
         else -> BillType.EXPENSE
     }
 
+    private val payChannelLabelRegex = Regex("""^(?:交易方式|付款方式|支付方式)\s*[:：]?\s*(.*)$""")
+    private val fundingParenRegex = Regex("""[（(][^）)]*[）)]?""")
+    private val detailedPayMethodRegex = Regex("""^(?:支付宝|微信支付|云闪付)-\S+$""")
+
+    /** "支付宝-花呗" -> "支付宝"; plain values are returned unchanged. */
+    internal fun payChannelOf(payMethod: String): String =
+        payMethod.trim().let { if (detailedPayMethodRegex.matches(it)) it.substringBefore('-') else it }
+
+    /**
+     * Reads the funding source from a labeled row ("交易方式 花呗" / "付款方式\n招商银行储蓄卡(1234)").
+     * Only labeled rows count, so promo cards like "花呗分期免息" never leak in.
+     */
+    internal fun extractAlipayFundingSource(text: String): String? {
+        val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        for (i in lines.indices) {
+            val match = payChannelLabelRegex.matchEntire(lines[i]) ?: continue
+            val sameLine = match.groupValues[1].trim()
+            val raw = sameLine.ifEmpty { lines.getOrNull(i + 1).orEmpty() }
+            normalizeFundingSource(raw)?.let { return it }
+        }
+        return null
+    }
+
+    private fun normalizeFundingSource(raw: String): String? {
+        val v = stripTrailingAmountFromMerchant(raw)
+            .replace(fundingParenRegex, "")
+            .trimEnd('>', '＞', '›', ' ')
+            .replace(Regex("""\s+"""), "")
+        if (v.isEmpty() || v in setOf("支付宝", "微信支付", "云闪付")) return null
+        return when {
+            v.contains("花呗") -> "花呗"
+            v.contains("余额宝") -> "余额宝"
+            v.contains("余额") -> "余额"
+            v.contains("借记卡") -> v.substringBefore("借记卡") + "储蓄卡"
+            v.contains("储蓄卡") -> v.substringBefore("储蓄卡") + "储蓄卡"
+            v.contains("信用卡") -> v.substringBefore("信用卡") + "信用卡"
+            v.length in 2..12 &&
+                v.all { it in '\u4e00'..'\u9fff' } &&
+                v !in ignoredHeaderWords &&
+                !receiptTableBoundaryRegex.containsMatchIn(v) -> v
+            else -> null
+        }
+    }
+
     internal fun detectPayMethod(text: String, sourceApp: String): String = when {
         sourceApp == "com.tencent.mm" || text.contains("微信支付") || text.contains("财付通") || text.contains("零钱") -> "微信支付"
-        sourceApp == "com.eg.android.AlipayGphone" || text.contains("支付宝") || text.contains("花呗") -> "支付宝"
+        sourceApp == "com.eg.android.AlipayGphone" || text.contains("支付宝") || text.contains("花呗") ->
+            extractAlipayFundingSource(text)?.let { "支付宝-$it" } ?: "支付宝"
         text.contains("招商银行") || text.contains("招行") -> "招商银行"
         text.contains("工商银行") || text.contains("工行") -> "工商银行"
         text.contains("建设银行") || text.contains("建行") -> "建设银行"
@@ -913,19 +963,32 @@ object LocalRegexParser {
         val firstTableIdx = lines.indexOfFirst { receiptTableBoundaryRegex.containsMatchIn(it) }
         val isReceiptLayout = firstTableIdx >= 0 || receiptMarkers.any { text.contains(it) }
         if (fromScreenshot && isReceiptLayout) {
+            val isWechatReceipt = (sourceApp == "com.tencent.mm" ||
+                text.contains("财付通") ||
+                text.contains("微信支付") ||
+                text.contains("当前状态") ||
+                text.contains("收单机构") ||
+                text.contains("发起群收款")) &&
+                sourceApp != "com.eg.android.AlipayGphone" &&
+                !text.contains("支付宝")
             val peerAccount = alipayPeerAccountRegex.find(text)?.groupValues?.getOrNull(1)?.trim()
                 ?.replace(Regex("""\s+\d{2,4}\*{3,}\d{2,4}$"""), "")
                 ?.trim()
-            val heroTitle = extractReceiptHeroMerchant(lines, firstTableIdx, fullMerchant)
+            val heroTitle = extractReceiptHeroMerchant(
+                lines = lines,
+                firstTableIdx = firstTableIdx,
+                fullMerchant = if (isWechatReceipt) null else fullMerchant,
+                preferBelowAmount = isWechatReceipt
+            )
             if (heroTitle != null) {
                 val isGenericTransferTitle = heroTitle in setOf("转账", "转账收款", "转账到支付宝", "转账到支付宝账户")
                 return if (isGenericTransferTitle && !peerAccount.isNullOrBlank()) "转账 · $peerAccount" else heroTitle
             }
             if (!peerAccount.isNullOrBlank()) return "转账 · $peerAccount"
             miniProgramMerchantRegex.find(text)?.groupValues?.getOrNull(1)?.trim()
-                ?.let { cleanCandidateTitle(it, fullMerchant) }
+                ?.let { cleanCandidateTitle(it, if (isWechatReceipt) null else fullMerchant) }
                 ?.let { return it }
-            if (!fullMerchant.isNullOrBlank()) return fullMerchant
+            if (!isWechatReceipt && !fullMerchant.isNullOrBlank()) return fullMerchant
             return null
         }
 
@@ -968,7 +1031,8 @@ object LocalRegexParser {
     private fun extractReceiptHeroMerchant(
         lines: List<String>,
         firstTableIdx: Int,
-        fullMerchant: String?
+        fullMerchant: String?,
+        preferBelowAmount: Boolean = false
     ): String? {
         val upperBound = if (firstTableIdx >= 0) firstTableIdx else lines.size
         if (upperBound <= 0) return null
@@ -979,11 +1043,20 @@ object LocalRegexParser {
 
         val heroAmountIdx = heroSlice.indexOfFirst { standaloneAmountLineRegex.matches(it) }
         if (heroAmountIdx >= 0) {
-            if (heroAmountIdx - 1 >= 0) {
-                cleanCandidateTitle(heroSlice[heroAmountIdx - 1], fullMerchant)?.let { return it }
-            }
-            if (heroAmountIdx + 1 < heroSlice.size) {
-                cleanCandidateTitle(heroSlice[heroAmountIdx + 1], fullMerchant)?.let { return it }
+            if (preferBelowAmount) {
+                if (heroAmountIdx + 1 < heroSlice.size) {
+                    cleanCandidateTitle(heroSlice[heroAmountIdx + 1], fullMerchant)?.let { return it }
+                }
+                if (heroAmountIdx - 1 >= 0) {
+                    cleanCandidateTitle(heroSlice[heroAmountIdx - 1], fullMerchant)?.let { return it }
+                }
+            } else {
+                if (heroAmountIdx - 1 >= 0) {
+                    cleanCandidateTitle(heroSlice[heroAmountIdx - 1], fullMerchant)?.let { return it }
+                }
+                if (heroAmountIdx + 1 < heroSlice.size) {
+                    cleanCandidateTitle(heroSlice[heroAmountIdx + 1], fullMerchant)?.let { return it }
+                }
             }
         }
 
@@ -996,10 +1069,15 @@ object LocalRegexParser {
     private fun isReceiptNavHeaderLine(raw: String): Boolean {
         val stripped = raw
             .replace(Regex("""[|Il丨¦•·。○●◎✓✔√×✕<‹>＞›…\.\-—_]"""), " ")
+            .replace(receiptNavIconNoiseRegex, "")
             .trim()
         if (stripped.isEmpty()) return false
         val tokens = stripped.split(Regex("""\s+""")).filter { it.isNotEmpty() }
-        return tokens.isNotEmpty() && tokens.all { it in receiptNavTokens }
+        if (tokens.isNotEmpty() && tokens.all { it in receiptNavTokens }) return true
+        if (stripped.contains("交易详") && (stripped.contains("主页") || stripped.contains("服务") || stripped.contains("会员"))) {
+            return true
+        }
+        return false
     }
 
     internal fun extractMaskedPersonalPayeeNickname(rawLine: String): String? {
@@ -1027,12 +1105,15 @@ object LocalRegexParser {
         extractMaskedPersonalPayeeNickname(trimmedRaw)?.let { return it }
 
         var line = stripTrailingAmountFromMerchant(trimmedRaw)
-            .trimStart('×', '✕', 'X', '<', '‹', '>', '♡', '✔', ' ')
-            .trimEnd('>', '＞', '›', ' ')
+            .trimStart('×', '✕', 'X', '<', '‹', '>', '♡', '✔', '|', '丨', '¦', '[', ']', ' ')
+            .trimEnd('>', '＞', '›', '|', '丨', '¦', ' ')
             .removeSuffix("♡ 喜欢")
             .removeSuffix("喜欢")
             .trim()
         if (line.length !in 2..24) return null
+        if (receiptTableBoundaryRegex.containsMatchIn(line)) return null
+        if (line.contains("商户全称") || line.contains("收款方全称") || line.contains("收单机构")) return null
+        if (isReceiptNavHeaderLine(line)) return null
         if (line in ignoredHeaderWords) return null
         if (ignoredHeaderWords.any { line.endsWith(" $it") || line.startsWith("$it  ") || line.startsWith("$it ") }) return null
         if (ignoredLineSubstrings.any { line.contains(it) }) return null

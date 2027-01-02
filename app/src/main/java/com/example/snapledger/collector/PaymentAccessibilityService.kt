@@ -30,6 +30,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -41,10 +42,14 @@ import kotlin.math.min
 class PaymentAccessibilityService : AccessibilityService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val screenshotExecutor = Dispatchers.Default.asExecutor()
     private var banner: BillFloatingBanner? = null
     private var inspectJob: Job? = null
     private var liveOcrJob: Job? = null
     private var screenshotCaptureJob: Job? = null
+
+    @Volatile
+    private var lastOcrWindowClass: String = ""
 
     private data class CachedForegroundEnrichment(
         val pkg: String,
@@ -138,8 +143,7 @@ class PaymentAccessibilityService : AccessibilityService() {
                 screenshotOverlayLatched = true
                 triggerInstantScreenshotCapture(
                     reason = "windows",
-                    triggerAtMs = System.currentTimeMillis(),
-                    allowOcrTakeScreenshot = true
+                    triggerAtMs = System.currentTimeMillis()
                 )
             } else if (!hasOverlay && screenshotOverlayLatched) {
                 screenshotOverlayLatched = false
@@ -161,8 +165,7 @@ class PaymentAccessibilityService : AccessibilityService() {
                 screenshotOverlayLatched = true
                 triggerInstantScreenshotCapture(
                     reason = "overlay",
-                    triggerAtMs = System.currentTimeMillis(),
-                    allowOcrTakeScreenshot = true
+                    triggerAtMs = System.currentTimeMillis()
                 )
             }
             return
@@ -281,8 +284,7 @@ class PaymentAccessibilityService : AccessibilityService() {
 
     private fun triggerInstantScreenshotCapture(
         reason: String,
-        triggerAtMs: Long,
-        allowOcrTakeScreenshot: Boolean
+        triggerAtMs: Long
     ) {
         if (!SnapLedgerApp.settings.current().enableScreenshotMonitor) return
         if (triggerAtMs - lastInstantScreenshotAtMs < 1_500L) return
@@ -293,11 +295,11 @@ class PaymentAccessibilityService : AccessibilityService() {
         BillPipeline.markInstantScreenshotStarted(triggerAtMs)
         screenshotCaptureJob?.cancel()
         screenshotCaptureJob = serviceScope.launch {
-            var delegatedToDirectOcr = false
             try {
                 val startNs = System.nanoTime()
-                val (nodeText, nodeCount) = extractActiveScreenText(targetPkg)
-                val canOcrFallback = allowOcrTakeScreenshot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                val snapshot = extractActiveScreenText(targetPkg)
+                val nodeText = snapshot.text
+                val nodeCount = snapshot.nodeCount
                 if (nodeText.isNotBlank()) {
                     val (handled, msg) = BillPipeline.processCapturedScreenText(
                         context = applicationContext,
@@ -306,7 +308,7 @@ class PaymentAccessibilityService : AccessibilityService() {
                         occurredAt = triggerAtMs,
                         sourceAppHint = targetPkg,
                         fallbackSummary = "截屏即时识别",
-                        requireConcreteMerchant = canOcrFallback
+                        requireConcreteMerchant = true
                     )
                     if (handled) {
                         BillPipeline.markInstantScreenshotSucceeded(triggerAtMs)
@@ -315,115 +317,7 @@ class PaymentAccessibilityService : AccessibilityService() {
                         return@launch
                     }
                 }
-                if (canOcrFallback) {
-                    // Wait briefly for OEM screenshot flash animation to clear before direct OCR capture.
-                    delay(260L)
-                    delegatedToDirectOcr = true
-                    captureScreenshotOcrDirect(targetPkg, triggerAtMs, reason)
-                }
             } finally {
-                if (!delegatedToDirectOcr) {
-                    BillPipeline.markInstantScreenshotFinished(triggerAtMs)
-                }
-            }
-        }
-    }
-
-    @RequiresApi(Build.VERSION_CODES.R)
-    private suspend fun captureScreenshotOcrDirect(
-        targetPkg: String,
-        triggerAtMs: Long,
-        reason: String
-    ) {
-        val now = System.currentTimeMillis()
-        val elapsed = now - lastAutoScreenshotAtMs
-        if (elapsed < 1_150L) {
-            delay(1_150L - elapsed)
-        }
-        lastAutoScreenshotAtMs = System.currentTimeMillis()
-
-        var callbackRegistered = false
-        try {
-            takeScreenshot(
-                Display.DEFAULT_DISPLAY,
-                mainExecutor,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: ScreenshotResult) {
-                        val softBitmap = runCatching {
-                            val hwBuffer = screenshot.hardwareBuffer
-                            val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
-                            val copied = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
-                            hwBuffer.close()
-                            hwBitmap?.recycle()
-                            copied
-                        }.getOrNull() ?: run {
-                            BillPipeline.markInstantScreenshotFinished(triggerAtMs)
-                            return
-                        }
-
-                        serviceScope.launch {
-                            var ocrBitmap: Bitmap = softBitmap
-                            val activeZone = BillFloatingBanner.activeOverlayZone(System.currentTimeMillis())
-                                ?: BillFloatingBanner.activeOverlayZone(triggerAtMs)
-                            var remainingZone = activeZone
-                            try {
-                                // Crop out SnapLedger's own top floating banner band without hiding or flickering the UI
-                                if (activeZone != null && softBitmap.height >= 400) {
-                                    val cropTopPx = (softBitmap.height * (activeZone.bottomRatio + 0.008f))
-                                        .toInt()
-                                        .coerceIn(0, (softBitmap.height * 0.36f).toInt())
-                                    if (cropTopPx > 0 && softBitmap.height - cropTopPx >= 200) {
-                                        val cropped = runCatching {
-                                            Bitmap.createBitmap(
-                                                softBitmap,
-                                                0,
-                                                cropTopPx,
-                                                softBitmap.width,
-                                                softBitmap.height - cropTopPx
-                                            )
-                                        }.getOrNull()
-                                        if (cropped != null) {
-                                            ocrBitmap = cropped
-                                            remainingZone = null
-                                        }
-                                    }
-                                }
-                                val ocrText = runCatching {
-                                    LocalOcrEngine.recognizeBitmap(ocrBitmap, remainingZone)
-                                }.getOrDefault("")
-                                val (handled, msg) = BillPipeline.processCapturedScreenText(
-                                    context = applicationContext,
-                                    rawText = ocrText,
-                                    source = BillSource.SCREENSHOT,
-                                    occurredAt = triggerAtMs,
-                                    sourceAppHint = targetPkg
-                                )
-                                if (handled) {
-                                    BillPipeline.markInstantScreenshotSucceeded(triggerAtMs)
-                                    val costMs = System.currentTimeMillis() - triggerAtMs
-                                    appendDiagLog("截屏直连OCR($reason/${costMs}ms): $targetPkg -> $msg")
-                                }
-                            } finally {
-                                if (ocrBitmap !== softBitmap && !ocrBitmap.isRecycled) {
-                                    ocrBitmap.recycle()
-                                }
-                                if (!softBitmap.isRecycled) {
-                                    softBitmap.recycle()
-                                }
-                                BillPipeline.markInstantScreenshotFinished(triggerAtMs)
-                            }
-                        }
-                    }
-
-                    override fun onFailure(errorCode: Int) {
-                        BillPipeline.markInstantScreenshotFinished(triggerAtMs)
-                        Log.d("SnapLedgerA11y", "Instant screenshot OCR failed code=$errorCode")
-                    }
-                }
-            )
-            callbackRegistered = true
-        } finally {
-            if (!callbackRegistered) {
                 BillPipeline.markInstantScreenshotFinished(triggerAtMs)
             }
         }
@@ -452,9 +346,22 @@ class PaymentAccessibilityService : AccessibilityService() {
     private suspend fun inspectActiveScreen(pkg: String, isWindowSwitch: Boolean) {
         val startNs = System.nanoTime()
         val now = System.currentTimeMillis()
-        val (nodeText, nodeCount) = extractActiveScreenText(pkg)
+        val snapshot = extractActiveScreenText(pkg)
+        val nodeText = snapshot.text
+        val nodeCount = snapshot.nodeCount
         val extractMs = (System.nanoTime() - startNs) / 1_000_000L
         val winCls = lastWindowClass.substringAfterLast('.')
+
+        // Top-level bottom tab bar (Alipay "我的" / WeChat "我" + sibling tabs) confirms this is NOT a payment result screen
+        if (snapshot.hasBottomNavBar) {
+            paymentArmedUntilMs = 0L
+            remittanceTransferArmedUntilMs = 0L
+            activeCapturedLiveSig = null
+            if (isWindowSwitch) {
+                appendDiagLog("一级导航页，已解除等待: $pkg ($winCls)")
+            }
+            return
+        }
 
         if (LiveScreenBillParser.isWechatTransferCashierWindow(lastWindowClass)) {
             remittanceTransferArmedUntilMs = now + 45_000L
@@ -471,7 +378,10 @@ class PaymentAccessibilityService : AccessibilityService() {
         }
 
         val isPaymentContext = now <= paymentArmedUntilMs ||
-            LiveScreenBillParser.isDedicatedPaymentResultWindow(lastWindowClass)
+            LiveScreenBillParser.isDedicatedPaymentResultWindow(lastWindowClass) ||
+            (pkg == "com.eg.android.AlipayGphone" &&
+                nodeText.isNotBlank() &&
+                LiveScreenBillParser.isStrongAlipayStandaloneResult(nodeText))
         val isLiveResult = nodeText.isNotBlank() && (
             LiveScreenBillParser.isLivePaymentResultScreen(nodeText) ||
                 (isPaymentContext && LiveScreenBillParser.isMaskedPayeeCompletionScreen(nodeText))
@@ -556,8 +466,9 @@ class PaymentAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Restrict automatic background OCR strictly to WeChat notification-less flows
-        // (P2P transfer result, incoming transfer receipt, incoming red packet) when nodes are hidden.
+        // Automatic background OCR for WeChat when Accessibility nodes are hidden:
+        // covers both notification-less flows (transfer / receipt / red packet) and standard payment success screens
+        // (verified via upper-region crop + WeChat Pay green badge check).
         if (pkg == "com.tencent.mm" &&
             nodeText.isBlank() &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
@@ -566,24 +477,38 @@ class PaymentAccessibilityService : AccessibilityService() {
             launchLiveOcrCapture(
                 pkg = pkg,
                 fallbackNodeText = null,
-                delayMs = 80L
+                windowClass = lastWindowClass,
+                delayMs = if (isWindowSwitch) 100L else 40L
             )
         }
     }
 
-    private fun isWechatAutoOcrWindow(nowMs: Long): Boolean =
-        LiveScreenBillParser.isWechatReceivedResultWindow(lastWindowClass) ||
+    private fun isWechatAutoOcrWindow(nowMs: Long): Boolean {
+        if (LiveScreenBillParser.isWechatOcrBlockedWindow(lastWindowClass)) return false
+        return LiveScreenBillParser.isWechatReceivedResultWindow(lastWindowClass) ||
             (nowMs <= remittanceTransferArmedUntilMs &&
-                LiveScreenBillParser.isWechatTransferResultWindow(lastWindowClass))
+                LiveScreenBillParser.isWechatTransferResultWindow(lastWindowClass)) ||
+            LiveScreenBillParser.isDedicatedPaymentResultWindow(lastWindowClass) ||
+            (nowMs <= paymentArmedUntilMs && !LiveScreenBillParser.isNonPaymentWindow(lastWindowClass))
+    }
 
     @RequiresApi(Build.VERSION_CODES.R)
     private fun launchLiveOcrCapture(
         pkg: String,
         fallbackNodeText: String?,
+        windowClass: String,
         delayMs: Long
     ) {
         if (notificationEnrichInFlight) return
-        if (liveOcrJob?.isActive == true) return
+        if (liveOcrJob?.isActive == true) {
+            if (lastOcrWindowClass == windowClass) return
+            if (LiveScreenBillParser.isDedicatedPaymentResultWindow(windowClass)) {
+                liveOcrJob?.cancel()
+            } else {
+                return
+            }
+        }
+        lastOcrWindowClass = windowClass
         liveOcrJob = serviceScope.launch {
             if (delayMs > 0L) delay(delayMs)
             if (notificationEnrichInFlight) return@launch
@@ -658,7 +583,7 @@ class PaymentAccessibilityService : AccessibilityService() {
             try {
                 // Fast node-only lookup (~10-30ms). Never block notifications with slow OCR capture:
                 // if the payment app hides Accessibility nodes, fall back immediately to instant banner.
-                val (initialNodeText, _) = extractActiveScreenText(expectedPkg)
+                val initialNodeText = extractActiveScreenText(expectedPkg).text
                 when (
                     val nodeRes = evaluateForegroundCandidate(
                         rawText = initialNodeText,
@@ -701,18 +626,21 @@ class PaymentAccessibilityService : AccessibilityService() {
     ) {
         val now = System.currentTimeMillis()
         val elapsed = now - lastAutoScreenshotAtMs
-        if (elapsed < 1_150L) {
-            delay(1_150L - elapsed)
+        if (elapsed < 1_050L) {
+            delay(1_050L - elapsed)
         }
         val afterWait = System.currentTimeMillis()
         if (pkg != "com.tencent.mm" || !isWechatAutoOcrWindow(afterWait)) {
             return
         }
+        val captureWinCls = lastWindowClass
+        val isRemittanceArmed = afterWait <= remittanceTransferArmedUntilMs
+        val captureStartNs = System.nanoTime()
         lastAutoScreenshotAtMs = afterWait
 
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
-            mainExecutor,
+            screenshotExecutor,
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
                     val softBitmap = runCatching {
@@ -730,11 +658,37 @@ class PaymentAccessibilityService : AccessibilityService() {
                     serviceScope.launch {
                         try {
                             val overlayZone = BillFloatingBanner.activeOverlayZone(System.currentTimeMillis())
-                            val ocrText = runCatching { LocalOcrEngine.recognizeBitmap(softBitmap, overlayZone) }
-                                .getOrDefault("")
+                            val notificationlessOnly = LiveScreenBillParser.isWechatNotificationlessOnlyWindow(captureWinCls)
+                            val allowFallback = LiveScreenBillParser.allowWechatNotificationlessFallback(
+                                captureWinCls,
+                                isRemittanceArmed
+                            )
+
+                            // Step 1: Fast upper-screen crop (5%..45%, scaled to 720px wide) + WeChat green badge verification.
+                            // Skipped for notification-less receipt/red-packet/remittance result pages that have no green badge.
+                            val headerRes = if (!notificationlessOnly) {
+                                runCatching {
+                                    LocalOcrEngine.recognizeWechatPaySuccessHeader(softBitmap, overlayZone)
+                                }.getOrNull()
+                            } else {
+                                null
+                            }
+                            val headerText = headerRes?.text.orEmpty()
+                            val validHeaderBill = headerRes?.hasGreenBadge == true &&
+                                headerText.isNotBlank() &&
+                                LiveScreenBillParser.isLivePaymentResultScreen(headerText)
+
+                            val ocrText = when {
+                                validHeaderBill -> headerText
+                                notificationlessOnly || allowFallback ->
+                                    runCatching {
+                                        LocalOcrEngine.recognizeBitmap(softBitmap, overlayZone, maxWidth = 720)
+                                    }.getOrDefault("")
+                                else -> ""
+                            }
                             val ts = System.currentTimeMillis()
-                            val validOcrBill = ocrText.isNotBlank() &&
-                                LiveScreenBillParser.isWechatNotificationlessScreen(ocrText)
+                            val validOcrBill = validHeaderBill ||
+                                (ocrText.isNotBlank() && LiveScreenBillParser.isWechatNotificationlessScreen(ocrText))
                             if (validOcrBill) {
                                 val ocrSig = buildSignature(pkg, ocrText)
                                 val cd = effectiveCooldownMs(ts)
@@ -767,13 +721,16 @@ class PaymentAccessibilityService : AccessibilityService() {
                                         }
                                         paymentArmedUntilMs = 0L
                                         remittanceTransferArmedUntilMs = 0L
+                                        val costMs = (System.nanoTime() - captureStartNs) / 1_000_000L
+                                        val winSimple = captureWinCls.substringAfterLast('.')
                                         val preview = ocrText.replace('\n', ' ').take(90)
-                                        appendDiagLog("OCR补全入账: $pkg preview=[$preview]")
+                                        val tag = if (validHeaderBill) "微信绿标头部OCR入账" else "OCR补全入账"
+                                        appendDiagLog("$tag(${costMs}ms/$winSimple): $pkg preview=[$preview]")
                                         return@launch
                                     }
                                 }
                             } else if (ocrText.isNotBlank()) {
-                                val winCls = lastWindowClass.substringAfterLast('.')
+                                val winCls = captureWinCls.substringAfterLast('.')
                                 val preview = ocrText.replace('\n', ' ').take(90)
                                 Log.d("SnapLedgerA11y", "OCR未命中结果页: $pkg ($winCls) preview=[$preview]")
                             }
@@ -792,7 +749,7 @@ class PaymentAccessibilityService : AccessibilityService() {
                         (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT ||
                             errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW)
                     ) {
-                        val waitMs = if (errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) 280L else 1_150L
+                        val waitMs = if (errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) 280L else 1_050L
                         appendDiagLog("自动抓屏重试(code=$errorCode/剩$retriesLeft): $pkg")
                         liveOcrJob = serviceScope.launch {
                             delay(waitMs)
@@ -864,12 +821,18 @@ class PaymentAccessibilityService : AccessibilityService() {
         val height: Int get() = (bottom - top).coerceAtLeast(1)
     }
 
+    private data class ScreenSnapshot(
+        val text: String,
+        val nodeCount: Int,
+        val hasBottomNavBar: Boolean
+    )
+
     /**
      * Traverses both Text and ContentDescription across the full hierarchy (including container
      * ViewGroups where WeChat Pay / Mini-Programs attach Desc labels), counting only non-empty
      * readable items toward the capture cap so deep wrapper trees never truncate early.
      */
-    private fun extractActiveScreenText(expectedPkg: String): Pair<String, Int> {
+    private fun extractActiveScreenText(expectedPkg: String): ScreenSnapshot {
         val items = ArrayList<PositionedText>(96)
         val roots = ArrayList<AccessibilityNodeInfo>(4)
 
@@ -886,7 +849,7 @@ class PaymentAccessibilityService : AccessibilityService() {
             }
         }
 
-        if (roots.isEmpty()) return "" to 0
+        if (roots.isEmpty()) return ScreenSnapshot("", 0, hasBottomNavBar = false)
 
         val tmpRect = Rect()
         var totalVisited = 0
@@ -946,7 +909,14 @@ class PaymentAccessibilityService : AccessibilityService() {
         for (r in roots) {
             traverse(r, 0)
         }
-        if (items.isEmpty()) return "" to 0
+        if (items.isEmpty()) return ScreenSnapshot("", 0, hasBottomNavBar = false)
+
+        val screenHeight = resources.displayMetrics.heightPixels
+        val hasBottomNav = LiveScreenBillParser.hasBottomPrimaryNavBar(
+            sourceApp = expectedPkg,
+            items = items.map { LiveScreenBillParser.ScreenTextItem(it.text, it.top, it.bottom, it.left) },
+            screenHeight = screenHeight
+        )
 
         items.sortWith(
             compareBy<PositionedText> { it.top }
@@ -984,7 +954,7 @@ class PaymentAccessibilityService : AccessibilityService() {
                 .distinct()
                 .joinToString("  ")
         }
-        return joined to items.size
+        return ScreenSnapshot(joined, items.size, hasBottomNav)
     }
 
     companion object {
@@ -1019,8 +989,7 @@ class PaymentAccessibilityService : AccessibilityService() {
             val inst = activeInstance ?: return
             inst.triggerInstantScreenshotCapture(
                 reason = "media_pending",
-                triggerAtMs = triggerAtMs,
-                allowOcrTakeScreenshot = inst.hasVisibleScreenshotOverlayWindow()
+                triggerAtMs = triggerAtMs
             )
         }
 

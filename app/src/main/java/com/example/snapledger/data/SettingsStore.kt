@@ -33,6 +33,7 @@ class SettingsStore(context: Context) {
             .putBoolean("enable_vibration", cleaned.enableVibration)
             .putBoolean("enable_sound", cleaned.enableSound)
             .putBoolean("hide_from_recents", cleaned.hideFromRecents)
+            .putBoolean("hide_income_balance", cleaned.hideIncomeBalance)
             .putLong("monthly_budget_cent", cleaned.monthlyBudgetCent)
             .putString("recurring_bills_json", serializeRecurringBills(cleaned.recurringBills))
             .putBoolean("enable_auto_ignore", cleaned.enableAutoIgnore)
@@ -81,6 +82,13 @@ class SettingsStore(context: Context) {
                     editor.putString("expense_categories_json", serializeStringList(resolvedExpenseCats))
                 }
             }
+            if (storedVersion < 3) {
+                val legacyDefault3 = setOf("蚂蚁财富", "花呗还款", "余额宝转入")
+                if (resolvedIgnore.size == legacyDefault3.size && resolvedIgnore.toSet() == legacyDefault3) {
+                    resolvedIgnore = defaults.autoIgnoreKeywords
+                    editor.putString("auto_ignore_keywords_json", serializeStringList(resolvedIgnore))
+                }
+            }
             editor.putInt(KEY_PREFS_VERSION, CURRENT_PREFS_VERSION).apply()
         }
 
@@ -92,6 +100,7 @@ class SettingsStore(context: Context) {
             enableVibration = prefs.getBoolean("enable_vibration", defaults.enableVibration),
             enableSound = prefs.getBoolean("enable_sound", defaults.enableSound),
             hideFromRecents = prefs.getBoolean("hide_from_recents", defaults.hideFromRecents),
+            hideIncomeBalance = prefs.getBoolean("hide_income_balance", defaults.hideIncomeBalance),
             monthlyBudgetCent = prefs.getLong("monthly_budget_cent", defaults.monthlyBudgetCent),
             recurringBills = parseRecurringBills(prefs.getString("recurring_bills_json", null)),
             enableAutoIgnore = prefs.getBoolean("enable_auto_ignore", defaults.enableAutoIgnore),
@@ -106,6 +115,6 @@ class SettingsStore(context: Context) {
 
     companion object {
         private const val KEY_PREFS_VERSION = "prefs_version"
-        private const val CURRENT_PREFS_VERSION = 2
+        private const val CURRENT_PREFS_VERSION = 3
     }
 }

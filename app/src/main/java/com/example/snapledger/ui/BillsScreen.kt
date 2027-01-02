@@ -56,6 +56,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -211,6 +212,14 @@ fun BillsScreen(
 
     val displayedMonth = months.getOrElse(pagerState.currentPage) { currentMonth }
     val displayedMonthBills = billsByMonth[displayedMonth].orEmpty()
+    val appSettings by com.example.snapledger.SnapLedgerApp.settings.settingsFlow.collectAsState()
+    val hideIncomeBalance = appSettings.hideIncomeBalance
+    val onToggleHideIncomeBalance: () -> Unit = {
+        val latest = com.example.snapledger.SnapLedgerApp.settings.current()
+        com.example.snapledger.SnapLedgerApp.settings.save(
+            latest.copy(hideIncomeBalance = !latest.hideIncomeBalance)
+        )
+    }
 
     LaunchedEffect(isDeleteMode, displayedMonthBills.isEmpty()) {
         if (isDeleteMode && displayedMonthBills.isEmpty()) {
@@ -238,6 +247,8 @@ fun BillsScreen(
             zone = zone,
             monthBills = monthBills,
             monthlyBudgetCent = monthlyBudgetCent,
+            hideIncomeBalance = hideIncomeBalance,
+            onToggleHideIncomeBalance = onToggleHideIncomeBalance,
             pendingCount = pendingCount,
             hasAccessibility = hasAccessibility,
             isDeleteMode = isDeleteMode,
@@ -276,6 +287,8 @@ private fun MonthBillsPage(
     zone: ZoneId,
     monthBills: List<Bill>,
     monthlyBudgetCent: Long,
+    hideIncomeBalance: Boolean,
+    onToggleHideIncomeBalance: () -> Unit,
     pendingCount: Int,
     hasAccessibility: Boolean,
     isDeleteMode: Boolean,
@@ -464,6 +477,8 @@ private fun MonthBillsPage(
                     balanceCent = monthBalanceCent,
                     monthlyBudgetCent = monthlyBudgetCent,
                     budgetRemainCent = budgetRemainCent,
+                    hideIncomeBalance = hideIncomeBalance,
+                    onToggleHideIncomeBalance = onToggleHideIncomeBalance,
                     series = expenseSeries,
                     pendingCount = if (isCurrentMonth) pendingCount else 0,
                     onClickBudget = onClickBudget
@@ -589,6 +604,8 @@ private fun HomeExpenseHero(
     balanceCent: Long,
     monthlyBudgetCent: Long,
     budgetRemainCent: Long?,
+    hideIncomeBalance: Boolean,
+    onToggleHideIncomeBalance: () -> Unit,
     series: HomeExpenseSeries,
     pendingCount: Int,
     onClickBudget: () -> Unit
@@ -639,8 +656,22 @@ private fun HomeExpenseHero(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onToggleHideIncomeBalance),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (hideIncomeBalance) AppIcons.VisibilityOff else AppIcons.Visibility,
+                    contentDescription = if (hideIncomeBalance) "显示收入和结余" else "隐藏收入和结余",
+                    tint = EmeraldTokens.TextMuted,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
             TabularAmountText(
-                text = "收入 ¥${formatCent(incomeCent)}",
+                text = if (hideIncomeBalance) "收入 ****" else "收入 ¥${formatCent(incomeCent)}",
                 style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
                 color = EmeraldTokens.Emerald,
                 fontWeight = FontWeight.SemiBold
@@ -651,9 +682,17 @@ private fun HomeExpenseHero(
                 color = EmeraldTokens.TextMuted
             )
             TabularAmountText(
-                text = "结余 ${if (balanceCent < 0) "-" else ""}¥${formatCent(kotlin.math.abs(balanceCent))}",
+                text = if (hideIncomeBalance) {
+                    "结余 ****"
+                } else {
+                    "结余 ${if (balanceCent < 0) "-" else ""}¥${formatCent(kotlin.math.abs(balanceCent))}"
+                },
                 style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
-                color = if (balanceCent >= 0) EmeraldTokens.TextSecondary else EmeraldTokens.DangerCoral,
+                color = when {
+                    hideIncomeBalance -> EmeraldTokens.TextSecondary
+                    balanceCent >= 0 -> EmeraldTokens.TextSecondary
+                    else -> EmeraldTokens.DangerCoral
+                },
                 fontWeight = FontWeight.Medium
             )
         }
@@ -1234,20 +1273,6 @@ internal fun TimelineBillRow(
                                             text = "定时",
                                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
                                             color = EmeraldTokens.TextSecondary
-                                        )
-                                    }
-                                }
-                                if (bill.type == BillType.EXPENSE && !bill.includeInBudget) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(5.dp))
-                                            .background(EmeraldTokens.TagBg)
-                                            .padding(horizontal = 5.dp, vertical = 0.5.dp)
-                                    ) {
-                                        Text(
-                                            text = "不计预算",
-                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                                            color = EmeraldTokens.TextMuted
                                         )
                                     }
                                 }

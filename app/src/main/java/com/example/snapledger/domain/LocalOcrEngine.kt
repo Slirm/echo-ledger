@@ -23,6 +23,11 @@ data class BannerOverlayZone(
     val bottomRatio: Float
 )
 
+data class WechatPaySuccessHeaderResult(
+    val text: String,
+    val hasGreenBadge: Boolean
+)
+
 internal data class OcrPositionedLine(
     val text: String,
     val left: Int,
@@ -78,10 +83,161 @@ object LocalOcrEngine {
 
     suspend fun recognizeBitmap(
         bitmap: Bitmap,
-        overlayZone: BannerOverlayZone? = null
+        overlayZone: BannerOverlayZone? = null,
+        maxWidth: Int = 0
     ): String {
-        val image = InputImage.fromBitmap(bitmap, 0)
-        return runRecognizer(image, overlayZone)
+        val scaled = scaleDownIfNeeded(bitmap, maxWidth)
+        val target = scaled ?: bitmap
+        return try {
+            val image = InputImage.fromBitmap(target, 0)
+            runRecognizer(image, overlayZone)
+        } finally {
+            if (scaled != null && !scaled.isRecycled) {
+                scaled.recycle()
+            }
+        }
+    }
+
+    private fun scaleDownIfNeeded(bitmap: Bitmap, maxWidth: Int): Bitmap? {
+        if (maxWidth <= 0 || bitmap.width <= maxWidth) return null
+        val scaledH = (bitmap.height.toLong() * maxWidth / bitmap.width).toInt().coerceAtLeast(1)
+        return runCatching {
+            Bitmap.createScaledBitmap(bitmap, maxWidth, scaledH, true)
+        }.getOrNull()?.takeIf { it !== bitmap }
+    }
+
+    /**
+     * Fast upper-screen OCR tailored for WeChat Pay completion screens:
+     * crops only the upper header region (~5%..45% height, excluding status bar and bottom promo ads),
+     * scales width down to 720px for faster ML Kit inference,
+     * verifies the signature WeChat Pay green badge immediately left of "支付成功",
+     * and returns only the clean header text (status + merchant + amount).
+     */
+    suspend fun recognizeWechatPaySuccessHeader(
+        bitmap: Bitmap,
+        overlayZone: BannerOverlayZone? = null
+    ): WechatPaySuccessHeaderResult {
+        if (bitmap.width < 100 || bitmap.height < 200) {
+            return WechatPaySuccessHeaderResult("", hasGreenBadge = false)
+        }
+        val cropTop = (bitmap.height * 0.05f).toInt().coerceIn(0, bitmap.height - 1)
+        val cropBottom = (bitmap.height * 0.45f).toInt().coerceIn(cropTop + 1, bitmap.height)
+        val cropHeight = cropBottom - cropTop
+        if (cropHeight < 80) {
+            return WechatPaySuccessHeaderResult("", hasGreenBadge = false)
+        }
+        val cropped = runCatching {
+            Bitmap.createBitmap(bitmap, 0, cropTop, bitmap.width, cropHeight)
+        }.getOrNull() ?: return WechatPaySuccessHeaderResult("", hasGreenBadge = false)
+        val scaled = scaleDownIfNeeded(cropped, maxWidth = 720)
+        val target = scaled ?: cropped
+
+        val adjustedZone = overlayZone?.let { zone ->
+            val zTopPx = zone.topRatio * bitmap.height
+            val zBotPx = zone.bottomRatio * bitmap.height
+            if (zBotPx <= cropTop || zTopPx >= cropBottom) {
+                null
+            } else {
+                BannerOverlayZone(
+                    topRatio = ((zTopPx - cropTop) / cropHeight).coerceIn(0f, 1f),
+                    bottomRatio = ((zBotPx - cropTop) / cropHeight).coerceIn(0f, 1f)
+                )
+            }
+        }
+
+        return try {
+            val visionText = recognizeVisionText(InputImage.fromBitmap(target, 0))
+            val text = reconstructVisualRows(visionText, target.height, adjustedZone)
+            val hasGreenBadge = detectWechatPaySuccessGreenBadge(target, visionText)
+            WechatPaySuccessHeaderResult(text = text, hasGreenBadge = hasGreenBadge)
+        } finally {
+            if (scaled != null && !scaled.isRecycled) {
+                scaled.recycle()
+            }
+            if (!cropped.isRecycled) {
+                cropped.recycle()
+            }
+        }
+    }
+
+    private suspend fun recognizeVisionText(image: InputImage): Text =
+        suspendCancellableCoroutine { cont ->
+            recognizer.process(image)
+                .addOnSuccessListener { visionText ->
+                    if (cont.isActive) cont.resume(visionText)
+                }
+                .addOnFailureListener { err ->
+                    if (cont.isActive) cont.resumeWithException(err)
+                }
+        }
+
+    private fun detectWechatPaySuccessGreenBadge(croppedBitmap: Bitmap, visionText: Text): Boolean {
+        for (block in visionText.textBlocks) {
+            for (line in block.lines) {
+                val raw = line.text.trim()
+                if (raw.length > 12) continue
+                val phraseIdx = raw.indexOf("支付成功").takeIf { it >= 0 }
+                    ?: raw.indexOf("付款成功").takeIf { it >= 0 }
+                    ?: continue
+                val box = line.boundingBox ?: continue
+                val hasLeadingToken = phraseIdx in 1..3
+                if (hasWechatGreenBadgeLeftOf(croppedBitmap, box.left, box.top, box.bottom, hasLeadingToken)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Checks whether the region immediately to the left of the "支付成功" text box contains
+     * WeChat Pay's signature green icon (#07C160 / RGB ~7,193,96).
+     * When the icon was not merged into the OCR line box, scans strictly to the left of textLeft
+     * so the green "支付成功" glyphs themselves are never mistaken for the badge.
+     */
+    internal fun hasWechatGreenBadgeLeftOf(
+        bitmap: Bitmap,
+        textLeft: Int,
+        textTop: Int,
+        textBottom: Int,
+        hasLeadingIconToken: Boolean = false
+    ): Boolean {
+        val textH = (textBottom - textTop).coerceAtLeast(12)
+        val scanRight = if (hasLeadingIconToken) {
+            (textLeft + (textH * 1.15f).toInt()).coerceIn(0, bitmap.width)
+        } else {
+            textLeft.coerceIn(0, bitmap.width)
+        }
+        val scanLeft = (textLeft - (textH * 2.2f).toInt()).coerceIn(0, scanRight)
+        val scanTop = (textTop - (textH * 0.35f).toInt()).coerceIn(0, bitmap.height)
+        val scanBottom = (textBottom + (textH * 0.35f).toInt()).coerceIn(scanTop, bitmap.height)
+        if (scanRight - scanLeft < 6 || scanBottom - scanTop < 6) return false
+
+        var greenCount = 0
+        var totalSamples = 0
+        val step = 2
+        var y = scanTop
+        while (y < scanBottom) {
+            var x = scanLeft
+            while (x < scanRight) {
+                val pixel = bitmap.getPixel(x, y)
+                if (isWechatPayGreenPixel(pixel)) {
+                    greenCount++
+                }
+                totalSamples++
+                x += step
+            }
+            y += step
+        }
+        if (totalSamples == 0) return false
+        return greenCount >= 12 && greenCount * 100 >= totalSamples * 4
+    }
+
+    internal fun isWechatPayGreenPixel(pixel: Int): Boolean {
+        val r = (pixel ushr 16) and 0xFF
+        val g = (pixel ushr 8) and 0xFF
+        val b = pixel and 0xFF
+        return g >= 145 && (g - r) >= 45 && (g - b) >= 35
     }
 
     private fun decodeSubsampledBitmap(context: Context, uri: Uri): Bitmap? = runCatching {

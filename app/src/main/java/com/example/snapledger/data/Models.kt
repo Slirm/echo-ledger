@@ -142,6 +142,7 @@ data class AppSettings(
     val enableVibration: Boolean = true,
     val enableSound: Boolean = false,
     val hideFromRecents: Boolean = true,
+    val hideIncomeBalance: Boolean = false,
     val monthlyBudgetCent: Long = 500_000L,
     val recurringBills: List<RecurringBill> = defaultRecurringBills(),
     val enableAutoIgnore: Boolean = true,
@@ -183,7 +184,7 @@ fun matchMerchantRule(merchant: String, rules: List<MerchantRule>): String? {
 }
 
 fun defaultAutoIgnoreKeywords(): List<String> = listOf(
-    "蚂蚁财富", "花呗还款", "余额宝转入"
+    "花呗还款", "余额宝转入"
 )
 
 val DEFAULT_CATEGORIES = listOf(

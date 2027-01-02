@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="200"
+    android:viewportHeight="200">
+
+    <!-- Soft ambient drop shadow behind wallet pocket -->
+    <path
+        android:fillColor="#0E4A6078"
+        android:pathData="M42,92 L158,92 Q168,92 168,102 L168,154 Q168,166 156,166 L44,166 Q32,166 32,154 L32,102 Q32,92 42,92 Z" />
+    <path
+        android:fillColor="#164A6078"
+        android:pathData="M44,92 L156,92 Q165,92 165,101 L165,152 Q165,163 154,163 L46,163 Q35,163 35,152 L35,101 Q35,92 44,92 Z" />
+
+    <!-- Back card: Royal Blue (tilted ~34 deg) -->
+    <group
+        android:pivotX="100"
+        android:pivotY="108"
+        android:rotation="34">
+        <path android:pathData="M56,42 L144,42 Q153,42 153,51 L153,104 Q153,113 144,113 L56,113 Q47,113 47,104 L47,51 Q47,42 56,42 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="153"
+                    android:endY="113"
+                    android:startX="47"
+                    android:startY="42"
+                    android:type="linear">
+                    <item android:color="#2E68FF" android:offset="0.0" />
+                    <item android:color="#194CE0" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- Contactless NFC wave icon -->
+        <path
+            android:pathData="M78,56 A5,5 0 0,1 83,61"
+            android:strokeColor="#E6FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeWidth="2.1" />
+        <path
+            android:pathData="M78,52 A9,9 0 0,1 87,61"
+            android:strokeColor="#E6FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeWidth="2.1" />
+        <path
+            android:pathData="M78,48 A13,13 0 0,1 91,61"
+            android:strokeColor="#E6FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeWidth="2.1" />
+    </group>
+
+    <!-- Middle card: Cyan Blue (tilted ~22 deg) -->
+    <group
+        android:pivotX="98"
+        android:pivotY="114"
+        android:rotation="22">
+        <path android:pathData="M52,58 L146,58 Q155,58 155,67 L155,120 Q155,129 146,129 L52,129 Q43,129 43,120 L43,67 Q43,58 52,58 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="155"
+                    android:endY="129"
+                    android:startX="43"
+                    android:startY="58"
+                    android:type="linear">
+                    <item android:color="#22C4F0" android:offset="0.0" />
+                    <item android:color="#009EE0" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- Card EMV chip -->
+        <path
+            android:fillColor="#D9FFFFFF"
+            android:pathData="M56,69 L68,69 Q71,69 71,72 L71,80 Q71,83 68,83 L56,83 Q53,83 53,80 L53,72 Q53,69 56,69 Z" />
+        <path
+            android:pathData="M59,69 L59,83 M65,69 L65,83 M53,76 L71,76"
+            android:strokeColor="#009EE0"
+            android:strokeWidth="1.2" />
+    </group>
+
+    <!-- Front card: Emerald Green (tilted ~12 deg) -->
+    <group
+        android:pivotX="96"
+        android:pivotY="122"
+        android:rotation="12">
+        <path android:pathData="M50,74 L146,74 Q155,74 155,83 L155,136 Q155,145 146,145 L50,145 Q41,145 41,136 L41,83 Q41,74 50,74 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="155"
+                    android:endY="145"
+                    android:startX="41"
+                    android:startY="74"
+                    android:type="linear">
+                    <item android:color="#19C98E" android:offset="0.0" />
+                    <item android:color="#08AD75" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- Crisp white Yen (¥) symbol -->
+        <path
+            android:pathData="M54,84 L60,92 L66,84 M60,92 L60,103 M54.5,94.5 L65.5,94.5 M54.5,98.8 L65.5,98.8"
+            android:strokeColor="#F5FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="2.4" />
+    </group>
+
+    <!-- Frosted translucent white wallet sleeve with centered U-notch -->
+    <path android:pathData="M46,96 L81,96 C85,96 86,109 100,109 C114,109 115,96 119,96 L154,96 Q163,96 163,105 L163,150 Q163,160 153,160 L47,160 Q37,160 37,150 L37,105 Q37,96 46,96 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="100"
+                android:endY="160"
+                android:startX="100"
+                android:startY="96"
+                android:type="linear">
+                <item android:color="#CCFFFFFF" android:offset="0.0" />
+                <item android:color="#E6F8FBFE" android:offset="0.55" />
+                <item android:color="#F5FFFFFF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Crisp frosted glass rim highlight -->
+    <path
+        android:pathData="M46,96.8 L81,96.8 C85,96.8 86,109.8 100,109.8 C114,109.8 115,96.8 119,96.8 L154,96.8 Q162.2,96.8 162.2,105 L162.2,150 Q162.2,159.2 153,159.2 L47,159.2 Q37.8,159.2 37.8,150 L37.8,105 Q37.8,96.8 46,96.8 Z"
+        android:strokeColor="#CCFFFFFF"
+        android:strokeWidth="1.5" />
+
+</vector>

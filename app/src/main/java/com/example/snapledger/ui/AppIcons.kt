@@ -420,4 +420,50 @@ object AppIcons {
         }
     }
 
+    val Visibility: ImageVector by lazy {
+        roundedIcon("Visibility") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(2.5f, 12.0f)
+                curveTo(4.8f, 7.8f, 8.2f, 5.8f, 12.0f, 5.8f)
+                curveTo(15.8f, 5.8f, 19.2f, 7.8f, 21.5f, 12.0f)
+                curveTo(19.2f, 16.2f, 15.8f, 18.2f, 12.0f, 18.2f)
+                curveTo(8.2f, 18.2f, 4.8f, 16.2f, 2.5f, 12.0f)
+                close()
+                moveTo(12.0f, 9.2f)
+                arcTo(2.8f, 2.8f, 0.0f, true, true, 11.99f, 9.2f)
+                close()
+            }
+        }
+    }
+
+    val VisibilityOff: ImageVector by lazy {
+        roundedIcon("VisibilityOff") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                // Closed eyelid downward curve
+                moveTo(3.0f, 10.2f)
+                curveTo(5.4f, 14.0f, 8.4f, 15.6f, 12.0f, 15.6f)
+                curveTo(15.6f, 15.6f, 18.6f, 14.0f, 21.0f, 10.2f)
+                // Three subtle lashes
+                moveTo(12.0f, 15.6f)
+                lineTo(12.0f, 18.8f)
+                moveTo(7.1f, 14.3f)
+                lineTo(5.4f, 17.0f)
+                moveTo(16.9f, 14.3f)
+                lineTo(18.6f, 17.0f)
+            }
+        }
+    }
+
 }

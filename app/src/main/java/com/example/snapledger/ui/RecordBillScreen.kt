@@ -36,6 +36,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -118,6 +119,9 @@ fun RecordBillScreen(
     var selectedPlatform by remember(initial) {
         mutableStateOf(initial?.let { LocalRegexParser.detectOrderPlatform(it) })
     }
+    var includeInBudget by remember(initial) {
+        mutableStateOf(initial?.includeInBudget ?: true)
+    }
     var occurredAt by remember(initial) {
         mutableLongStateOf(initial?.occurredAt ?: System.currentTimeMillis())
     }
@@ -179,7 +183,7 @@ fun RecordBillScreen(
             payMethod = initial?.payMethod ?: "",
             occurredAt = occurredAt,
             isDraft = false,
-            includeInBudget = initial?.includeInBudget ?: true,
+            includeInBudget = if (type == BillType.EXPENSE) includeInBudget else true,
             platformTag = finalPlatformTag
         )
         onSave(saved, keepOpen)
@@ -187,6 +191,7 @@ fun RecordBillScreen(
             amountText = ""
             noteText = ""
             selectedPlatform = null
+            includeInBudget = true
             errorMsg = null
             occurredAt = System.currentTimeMillis()
             focusRequester.requestFocus()
@@ -378,6 +383,42 @@ fun RecordBillScreen(
                             rowSpacing = 14.dp,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 14.dp)
                         )
+                    }
+
+                    if (type == BillType.EXPENSE) {
+                        GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 10.dp)
+                                ) {
+                                    Text(
+                                        text = "记录预算",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = EmeraldTokens.TextPrimary
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = if (includeInBudget) "计入本月剩余预算消耗"
+                                        else "不扣减本月剩余预算（仍计入本月支出）",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = EmeraldTokens.TextSecondary
+                                    )
+                                }
+                                Switch(
+                                    checked = includeInBudget,
+                                    onCheckedChange = { includeInBudget = it }
+                                )
+                            }
+                        }
                     }
 
                     // Single-select platform tag card (tap again or tap "清除" to clear)

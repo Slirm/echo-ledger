@@ -237,7 +237,7 @@ class LedgerCoreTest {
         assertEquals("汇潮记(萝岗店)", parsedFood.merchant)
         assertEquals(1800L, parsedFood.amountCent)
         assertEquals("餐饮", parsedFood.category)
-        assertEquals("支付宝", parsedFood.payMethod)
+        assertEquals("支付宝-花呗", parsedFood.payMethod)
 
         val alipayMetro = """
             < 账单详情 全部账单
@@ -817,6 +817,87 @@ class LedgerCoreTest {
     }
 
     @Test
+    fun alipayPaymentCodeResultWithPromoCardsExtractsMerchant() {
+        val variants = listOf(
+            // 金额 ¥ 与数字拆成两个节点，商户行与金额同节点
+            """
+                完成
+                支付成功
+                ¥
+                15.00
+                广州市勇创饮食管理有限公司 ¥15.00
+                交易方式
+                花呗
+                支付有礼
+                8元
+                漫花抽纸优惠券
+                分期生活
+                满11.9元可用
+                免费领
+                20岁+工资到账就花光?
+                蚂蚁保
+                可领3.3万元已算好
+                去看看
+                2元
+                闪购支付红包
+                淘宝闪购
+                可叠加使用
+                完成
+            """.trimIndent(),
+            // 金额整体一个节点，商户与右侧金额分开
+            """
+                支付成功
+                ¥15.00
+                广州市勇创饮食管理有限公司
+                ¥15.00
+                交易方式
+                花呗
+                支付有礼
+                蚂蚁保
+                淘宝闪购
+                借钱
+                完成
+            """.trimIndent()
+        )
+        for (screen in variants) {
+            assertTrue(LiveScreenBillParser.isLivePaymentResultScreen(screen))
+            val bill = LiveScreenBillParser.parseLiveScreenBill(
+                text = screen,
+                sourceApp = "com.eg.android.AlipayGphone",
+                occurredAt = 1_797_706_050_000L,
+                ruleLookup = { null }
+            )
+            assertNotNull(bill)
+            assertEquals(1500L, bill!!.amountCent)
+            assertEquals("广州市勇创饮食管理有限公司", bill.merchant)
+            assertEquals(BillType.EXPENSE, bill.type)
+            assertEquals("支付宝-花呗", bill.payMethod)
+        }
+    }
+
+    @Test
+    fun alipayFundingSourceIsAppendedToPayMethod() {
+        val alipay = "com.eg.android.AlipayGphone"
+        fun pm(text: String) = LocalRegexParser.detectPayMethod(text, alipay)
+        assertEquals("支付宝-花呗", pm("支付成功\n交易方式\n花呗"))
+        assertEquals("支付宝-余额", pm("付款方式  账户余额"))
+        assertEquals("支付宝-余额宝", pm("付款方式\n余额宝 >"))
+        assertEquals("支付宝-招商银行储蓄卡", pm("付款方式\n招商银行储蓄卡(1234)"))
+        assertEquals("支付宝-建设银行储蓄卡", pm("交易方式 建设银行借记卡（尾号5678）"))
+        assertEquals("支付宝-广发银行信用卡", pm("付款方式\n广发银行信用卡(8888)"))
+        // 没有标签行，广告里的“花呗”不算
+        assertEquals("支付宝", pm("支付成功\n¥15.00\n花呗分期免息"))
+        // 微信不受影响
+        assertEquals("微信支付", LocalRegexParser.detectPayMethod("支付方式 零钱", "com.tencent.mm"))
+
+        // 通用商户名判定与合并
+        assertTrue(LocalRegexParser.isGenericPaymentTitle("支付宝", "支付宝-花呗"))
+        assertTrue(LocalRegexParser.isGenericPaymentTitle("支付宝-花呗"))
+        assertEquals("支付宝-花呗", BillDeduplicator.mergePayMethod("支付宝", "支付宝-花呗"))
+        assertEquals("支付宝", LocalRegexParser.payChannelOf("支付宝-花呗"))
+    }
+
+    @Test
     fun livePaymentScreenRecognizesWeChatTransferAndAlipayAndRejectsChat() {
         // 1. User's exact WeChat P2P Transfer result screen (Image 2), including split-line ¥ + 0.01
         val wechatTransferScreen = """
@@ -861,7 +942,7 @@ class LedgerCoreTest {
         assertEquals(1800L, alipayBill!!.amountCent)
         assertEquals("瑞幸咖啡(萝岗店)", alipayBill.merchant)
         assertEquals("饮料", alipayBill.category)
-        assertEquals("支付宝", alipayBill.payMethod)
+        assertEquals("支付宝-花呗", alipayBill.payMethod)
 
         // 3. WeChat Chat screen (Image 1) must NEVER trigger false auto-billing
         val wechatChatScreen = """
@@ -1285,7 +1366,19 @@ class LedgerCoreTest {
     fun autoIgnoreKeywordsSkipAntFortuneAutoInvestWithoutBlockingNormalYuebaoSpending() {
         val defaults = defaultAutoIgnoreKeywords()
 
-        // 1. User's exact Alipay Ant Fortune daily auto-invest bill detail screen
+        // 1. Default 2 keywords cover Huabei repayment and Yu'e Bao transfer-in (蚂蚁财富 removed)
+        assertEquals(listOf("花呗还款", "余额宝转入"), defaults)
+        assertEquals(
+            "花呗还款",
+            LocalRegexParser.matchIgnoreKeyword("支付宝：花呗还款成功，金额 1280.00元", defaults)
+        )
+        assertEquals(
+            "余额宝转入",
+            LocalRegexParser.matchIgnoreKeyword("支付宝：余额宝转入 500.00元 成功", defaults)
+        )
+
+        // 2. Custom keyword list (e.g. user manually adds 蚂蚁财富) still filters Ant Fortune bill details
+        val customWithAnt = listOf("蚂蚁财富", "花呗还款", "余额宝转入")
         val antFortuneBill = """
             账单详情  全部账单
             蚂蚁财富-蚂蚁（杭州）基金销售有限公司
@@ -1296,23 +1389,9 @@ class LedgerCoreTest {
             服务详情  蚂蚁财富-大成标普500等权重指数(Q... 查看详情 >
             账单分类  投资理财 >
         """.trimIndent()
-        assertNotNull(LocalRegexParser.matchIgnoreKeyword(antFortuneBill, defaults, enabled = true))
-        assertNull(LocalRegexParser.matchIgnoreKeyword(antFortuneBill, defaults, enabled = false))
-
-        // 2. Default 3 keywords cover Ant Fortune, Huabei repayment, and Yu'e Bao transfer-in
-        assertEquals(listOf("蚂蚁财富", "花呗还款", "余额宝转入"), defaults)
-        assertEquals(
-            "蚂蚁财富",
-            LocalRegexParser.matchIgnoreKeyword("支付宝：蚂蚁财富定投计划已从余额宝扣款50.00元", defaults)
-        )
-        assertEquals(
-            "花呗还款",
-            LocalRegexParser.matchIgnoreKeyword("支付宝：花呗还款成功，金额 1280.00元", defaults)
-        )
-        assertEquals(
-            "余额宝转入",
-            LocalRegexParser.matchIgnoreKeyword("支付宝：余额宝转入 500.00元 成功", defaults)
-        )
+        assertNotNull(LocalRegexParser.matchIgnoreKeyword(antFortuneBill, customWithAnt, enabled = true))
+        assertNull(LocalRegexParser.matchIgnoreKeyword(antFortuneBill, customWithAnt, enabled = false))
+        assertNull(LocalRegexParser.matchIgnoreKeyword(antFortuneBill, defaults, enabled = true))
 
         // 3. Normal daily consumption paid via 余额宝 MUST NOT be ignored!
         val normalYuebaoCoffee = """
@@ -2004,7 +2083,7 @@ class LedgerCoreTest {
         assertEquals("", parsedOcr.summary)
         assertEquals(2280L, parsedOcr.amountCent)
         assertEquals("餐饮", parsedOcr.category)
-        assertEquals("支付宝", parsedOcr.payMethod)
+        assertEquals("支付宝-花呗", parsedOcr.payMethod)
         assertEquals("美团", parsedOcr.platformTag)
         assertEquals("美团", LocalRegexParser.detectOrderPlatform(parsedOcr))
         assertFalse(shouldAppendSummaryToNote(parsedOcr.merchant, parsedOcr.summary))
@@ -2189,6 +2268,141 @@ class LedgerCoreTest {
             备注 申请撤销投诉已完成
         """.trimIndent()
         assertTrue(LocalRegexParser.stripSelfBannerLines(normalWithUndoWord).contains("申请撤销投诉已完成"))
+
+        // Mid/bottom-page text beyond top 10 lines containing "撤销" + pay channel must NEVER delete amounts above it
+        val bodyUndoAfterTop10 = buildString {
+            appendLine("账单详情")
+            appendLine("鸡柳大人")
+            for (n in 1..9) appendLine("占位行 $n")
+            appendLine("实付 -¥22.80")
+            appendLine("说明 · 支付宝 撤销申请已受理")
+        }.trimIndent()
+        val strippedBodyUndo = LocalRegexParser.stripSelfBannerLines(bodyUndoAfterTop10)
+        assertTrue(strippedBodyUndo.contains("22.80"))
+        assertTrue(strippedBodyUndo.contains("撤销申请已受理"))
+    }
+
+    @Test
+    fun headerCutoffBottomNavDetectionAndTighterDedupRulesWork() {
+        // 1. Payment result screen cuts off right after 交易方式 value even when promo section is renamed
+        val renamedPromoScreen = """
+            完成
+            支付成功
+            ¥
+            15.00
+            广州市勇创饮食管理有限公司 ¥15.00
+            交易方式
+            花呗
+            推荐服务
+            蚂蚁保
+            淘宝闪购
+            借钱
+        """.trimIndent()
+        assertTrue(LiveScreenBillParser.isStrongAlipayStandaloneResult(renamedPromoScreen))
+        val parsed = LiveScreenBillParser.parseLiveScreenBill(
+            text = renamedPromoScreen,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = 1_798_643_500_000L,
+            ruleLookup = { null }
+        )!!
+        assertEquals(1500L, parsed.amountCent)
+        assertEquals("广州市勇创饮食管理有限公司", parsed.merchant)
+        assertEquals("支付宝-花呗", parsed.payMethod)
+
+        // Ensure "支付方式 支付宝" never yields "支付宝-支付宝"
+        assertEquals("支付宝", LocalRegexParser.detectPayMethod("支付成功\n¥11.00\n支付方式 支付宝", "com.eg.android.AlipayGphone"))
+
+        // 2. Bottom primary navigation bar detection (Alipay "我的" + sibling in bottom 14%)
+        val alipayHomeBar = listOf(
+            LiveScreenBillParser.ScreenTextItem("AI", top = 2190, bottom = 2310, left = 40),
+            LiveScreenBillParser.ScreenTextItem("理财", top = 2210, bottom = 2280, left = 460),
+            LiveScreenBillParser.ScreenTextItem("新动态", top = 2170, bottom = 2210, left = 690),
+            LiveScreenBillParser.ScreenTextItem("我的", top = 2210, bottom = 2280, left = 920)
+        )
+        assertTrue(LiveScreenBillParser.hasBottomPrimaryNavBar("com.eg.android.AlipayGphone", alipayHomeBar, 2400))
+
+        // "我的" inside page content (not in bottom band) must NOT trigger home detection
+        val midPageMine = listOf(
+            LiveScreenBillParser.ScreenTextItem("我的", top = 900, bottom = 960, left = 900),
+            LiveScreenBillParser.ScreenTextItem("理财", top = 900, bottom = 960, left = 460)
+        )
+        assertFalse(LiveScreenBillParser.hasBottomPrimaryNavBar("com.eg.android.AlipayGphone", midPageMine, 2400))
+
+        // WeChat bottom nav bar ("微信 / 通讯录 / 发现 / 我")
+        val wechatHomeBar = listOf(
+            LiveScreenBillParser.ScreenTextItem("微信", top = 2240, bottom = 2300, left = 60),
+            LiveScreenBillParser.ScreenTextItem("通讯录", top = 2240, bottom = 2300, left = 320),
+            LiveScreenBillParser.ScreenTextItem("发现", top = 2240, bottom = 2300, left = 600),
+            LiveScreenBillParser.ScreenTextItem("我", top = 2240, bottom = 2300, left = 900)
+        )
+        assertTrue(LiveScreenBillParser.hasBottomPrimaryNavBar("com.tencent.mm", wechatHomeBar, 2400))
+
+        // 3. Dedup rules: 60s manual screenshot, 20s auto cross-source, 15s a11y-a11y, full refund keeps separate
+        val baseExpense = Bill(
+            id = 10L,
+            type = BillType.EXPENSE,
+            amountCent = 1500L,
+            merchant = "瑞幸咖啡",
+            category = "饮料",
+            payMethod = "支付宝-花呗",
+            source = BillSource.NOTIFICATION,
+            sourceApp = "com.eg.android.AlipayGphone",
+            occurredAt = 1_000_000L,
+            rawText = "订单号 202612300001234567"
+        )
+        // Full refund sharing exact same order ID and amount MUST NOT merge into the original expense
+        val fullRefund = baseExpense.copy(id = 0L, type = BillType.REFUND, occurredAt = 1_005_000L)
+        assertNull(BillDeduplicator.mergeIfDuplicate(fullRefund, listOf(baseExpense)))
+
+        // Manual screenshot at 45s merges when generic, refuses when >60s, refuses when concrete distinct merchant
+        val genericNotif = baseExpense.copy(merchant = "支付宝", rawText = "")
+        assertNotNull(
+            BillDeduplicator.mergeIfDuplicate(
+                genericNotif.copy(id = 0L, merchant = "瑞幸咖啡", source = BillSource.SCREENSHOT, occurredAt = 1_045_000L),
+                listOf(genericNotif)
+            )
+        )
+        assertNull(
+            BillDeduplicator.mergeIfDuplicate(
+                genericNotif.copy(id = 0L, merchant = "瑞幸咖啡", source = BillSource.SCREENSHOT, occurredAt = 1_065_000L),
+                listOf(genericNotif)
+            )
+        )
+        assertNull(
+            BillDeduplicator.mergeIfDuplicate(
+                baseExpense.copy(id = 0L, merchant = "麦当劳", source = BillSource.SCREENSHOT, occurredAt = 1_020_000L, rawText = ""),
+                listOf(baseExpense.copy(rawText = ""))
+            )
+        )
+
+        // Auto cross-source (Notification + Accessibility) merges at 18s, keeps separate at 25s
+        assertNotNull(
+            BillDeduplicator.mergeIfDuplicate(
+                genericNotif.copy(id = 0L, merchant = "瑞幸咖啡", source = BillSource.ACCESSIBILITY, occurredAt = 1_018_000L),
+                listOf(genericNotif)
+            )
+        )
+        assertNull(
+            BillDeduplicator.mergeIfDuplicate(
+                genericNotif.copy(id = 0L, merchant = "瑞幸咖啡", source = BillSource.ACCESSIBILITY, occurredAt = 1_025_000L),
+                listOf(genericNotif)
+            )
+        )
+
+        // Accessibility + Accessibility merges at 12s, keeps separate at 18s
+        val a11yBase = genericNotif.copy(source = BillSource.ACCESSIBILITY)
+        assertNotNull(
+            BillDeduplicator.mergeIfDuplicate(
+                a11yBase.copy(id = 0L, occurredAt = 1_012_000L),
+                listOf(a11yBase)
+            )
+        )
+        assertNull(
+            BillDeduplicator.mergeIfDuplicate(
+                a11yBase.copy(id = 0L, occurredAt = 1_018_000L),
+                listOf(a11yBase)
+            )
+        )
     }
 
     @Test
@@ -2663,5 +2877,166 @@ class LedgerCoreTest {
         assertEquals(BillType.INCOME, parsedTypoRp?.type)
         assertEquals("微信红包", parsedTypoRp?.merchant)
         assertEquals("其它收入", parsedTypoRp?.category)
+    }
+
+    @Test
+    fun `wechat receipt prefers merchant below amount and ignores nav typo and full merchant table row`() {
+        val p2pShot = """
+            2026年12月31日
+            23:57 | 微信
+            段小奈、  留言
+            SHOUZUO
+            主页  O交易详惰
+            -3.00
+            段小奈、SHOUZUO
+            当前状态  支付成功
+            收单机构  财付通支付科技有限公司
+            支付时间  2026年12月31日 18:51:25
+            支付方式  招商银行储蓄卡(1959)
+            交易单号  4500000600202612311233231779
+            经营单号  10089250098417987142790115182100
+        """.trimIndent()
+
+        val parsedP2p = LocalRegexParser.parseFallbackDraft(
+            text = p2pShot,
+            source = BillSource.SCREENSHOT,
+            sourceApp = "ocr",
+            occurredAt = 1_798_738_200_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(parsedP2p)
+        assertEquals(300L, parsedP2p!!.amountCent)
+        assertEquals("段小奈、SHOUZUO", parsedP2p.merchant)
+        assertEquals("微信支付", parsedP2p.payMethod)
+
+        val sevenElevenShot = """
+            广东 ELEVEN 7  ♡ 喜欢
+            等1万+人喜欢
+            附近门店 >
+            小程序  前往小程序 >
+            服务  会员  O交易详惰
+            -26.80
+            广东 ELEVEN 7
+            当前状态  支付成功
+            支付时间  2026年12月31日 22:46:52
+            商品  订单:
+            130004200126123122464699931108
+            商户全称  广东赛壹便利店有限公司
+            收单机构  财付通支付科技有限公司
+            支付方式  招商银行储蓄卡(1959)
+            交易单号  4200003267202612319279641755
+        """.trimIndent()
+
+        val parsedSeven = LocalRegexParser.parseFallbackDraft(
+            text = sevenElevenShot,
+            source = BillSource.SCREENSHOT,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_738_400_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(parsedSeven)
+        assertEquals(2680L, parsedSeven!!.amountCent)
+        assertEquals("广东 ELEVEN 7", parsedSeven.merchant)
+
+        // Table rows with leading border noise like "|商户全称  广东蛋立..." must never be accepted as title
+        assertNull(LocalRegexParser.cleanCandidateTitle("|商户全称  广东蛋立便利店有限公司", null))
+        assertNull(LocalRegexParser.cleanCandidateTitle("主页  O交易详惰", null))
+        assertNull(LocalRegexParser.cleanCandidateTitle("服务  会员  O交易详情", null))
+    }
+
+    @Test
+    fun `wechat pay success upper header extracts merchant above amount and detects green badge pixel`() {
+        // Pure WeChat Pay green (#07C160) & slightly lighter anti-aliased green match; gray/red/blue/white reject
+        assertTrue(LocalOcrEngine.isWechatPayGreenPixel(0xFF07C160.toInt()))
+        assertTrue(LocalOcrEngine.isWechatPayGreenPixel(0xFF2DC874.toInt()))
+        assertFalse(LocalOcrEngine.isWechatPayGreenPixel(0xFFFFFFFF.toInt()))
+        assertFalse(LocalOcrEngine.isWechatPayGreenPixel(0xFF1677FF.toInt())) // Alipay blue
+        assertFalse(LocalOcrEngine.isWechatPayGreenPixel(0xFFE54D42.toInt())) // Promo red
+        assertFalse(LocalOcrEngine.isWechatPayGreenPixel(0xFF222222.toInt())) // Text dark gray
+
+        // Simulated cropped upper-header OCR text (with and without icon misread prefix "O ")
+        val headerClean = """
+            支付成功
+            小霞包点
+            ¥ 3.00
+        """.trimIndent()
+        val bill1 = LiveScreenBillParser.parseLiveScreenBill(
+            text = headerClean,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_739_700_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(bill1)
+        assertEquals(BillType.EXPENSE, bill1!!.type)
+        assertEquals(300L, bill1.amountCent)
+        assertEquals("小霞包点", bill1.merchant)
+        assertEquals("微信支付", bill1.payMethod)
+
+        val headerWithIconTypo = """
+            O 支付成功
+            小霞包点
+            ¥ 3.00
+        """.trimIndent()
+        val bill2 = LiveScreenBillParser.parseLiveScreenBill(
+            text = headerWithIconTypo,
+            sourceApp = "com.tencent.mm",
+            occurredAt = 1_798_739_700_000L,
+            ruleLookup = { null }
+        )
+        assertNotNull(bill2)
+        assertEquals(300L, bill2!!.amountCent)
+        assertEquals("小霞包点", bill2.merchant)
+        assertEquals("微信支付", bill2.payMethod)
+    }
+
+    @Test
+    fun `wechat ocr blocks cashiers dialogs and restricts full screen fallback to notificationless flows`() {
+        val blocked = listOf(
+            "com.tencent.mm.plugin.wallet_core.ui.WalletPayUI",
+            "com.tencent.mm.plugin.wallet.pay.ui.PayUI",
+            "com.tencent.mm.plugin.remittance.ui.RemittanceUI",
+            "com.tencent.mm.plugin.remittance.ui.RemittanceBusiUI",
+            "com.tencent.mm.plugin.offline.ui.WalletOfflineCoinPurseUI",
+            "com.tencent.mm.ui.widget.dialog.WcPayCashierDialog",
+            "com.tencent.mm.ui.widget.dialog.k2",
+            "com.tencent.mm.ui.base.v3",
+            "com.tencent.mm.ui.LauncherUI",
+            "com.tencent.mm.ui.chatting.variants.ChattingMainUI"
+        )
+        blocked.forEach { win ->
+            assertTrue("Expected blocked: $win", LiveScreenBillParser.isWechatOcrBlockedWindow(win))
+        }
+
+        val allowed = listOf(
+            "com.tencent.mm.plugin.wallet_core.ui.WalletOrderInfoNewUI",
+            "com.tencent.mm.plugin.wallet_core.ui.WalletOrderInfoUI",
+            "com.tencent.mm.plugin.remittance.ui.RemittanceBusiResultUI",
+            "com.tencent.mm.plugin.remittance.ui.RemittanceResultNewUI",
+            "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+            "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyNewDetailUI",
+            "com.tencent.mm.framework.app.UIPageFragmentActivity"
+        )
+        allowed.forEach { win ->
+            assertFalse("Expected allowed: $win", LiveScreenBillParser.isWechatOcrBlockedWindow(win))
+        }
+
+        // Dedicated result windows never get blocked even if a substring overlaps
+        assertTrue(LiveScreenBillParser.isDedicatedPaymentResultWindow("com.tencent.mm.plugin.remittance.ui.RemittanceBusiResultUI"))
+
+        // Notificationless-only windows skip the green-badge header crop
+        assertTrue(LiveScreenBillParser.isWechatNotificationlessOnlyWindow("com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI"))
+        assertTrue(LiveScreenBillParser.isWechatNotificationlessOnlyWindow("com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyNewDetailUI"))
+        assertTrue(LiveScreenBillParser.isWechatNotificationlessOnlyWindow("com.tencent.mm.plugin.remittance.ui.RemittanceResultNewUI"))
+        assertFalse(LiveScreenBillParser.isWechatNotificationlessOnlyWindow("com.tencent.mm.plugin.wallet_core.ui.WalletOrderInfoNewUI"))
+        assertFalse(LiveScreenBillParser.isWechatNotificationlessOnlyWindow("com.tencent.mm.plugin.remittance.ui.RemittanceBusiResultUI"))
+        assertFalse(LiveScreenBillParser.isWechatNotificationlessOnlyWindow("com.tencent.mm.framework.app.UIPageFragmentActivity"))
+
+        // Full-screen fallback OCR is forbidden on standard payment success screens and unarmed UIPageFragmentActivity
+        assertTrue(LiveScreenBillParser.allowWechatNotificationlessFallback("com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI", remittanceTransferArmed = false))
+        assertTrue(LiveScreenBillParser.allowWechatNotificationlessFallback("com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyNewDetailUI", remittanceTransferArmed = false))
+        assertTrue(LiveScreenBillParser.allowWechatNotificationlessFallback("com.tencent.mm.framework.app.UIPageFragmentActivity", remittanceTransferArmed = true))
+        assertFalse(LiveScreenBillParser.allowWechatNotificationlessFallback("com.tencent.mm.framework.app.UIPageFragmentActivity", remittanceTransferArmed = false))
+        assertFalse(LiveScreenBillParser.allowWechatNotificationlessFallback("com.tencent.mm.plugin.wallet_core.ui.WalletOrderInfoNewUI", remittanceTransferArmed = true))
+        assertFalse(LiveScreenBillParser.allowWechatNotificationlessFallback("com.tencent.mm.plugin.remittance.ui.RemittanceBusiResultUI", remittanceTransferArmed = true))
     }
 }

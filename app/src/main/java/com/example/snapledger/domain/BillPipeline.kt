@@ -9,11 +9,9 @@ import com.example.snapledger.data.AppSettings
 import com.example.snapledger.data.Bill
 import com.example.snapledger.data.BillSource
 import com.example.snapledger.data.LedgerDb
-import com.example.snapledger.data.PendingTask
 import com.example.snapledger.data.isFallbackCategory
 import com.example.snapledger.notification.BillFloatingBanner
 import com.example.snapledger.notification.BillNotifier
-import com.example.snapledger.worker.AiParseWorker
 import kotlinx.coroutines.delay
 
 import kotlin.math.abs
@@ -95,10 +93,7 @@ object BillPipeline {
         )
 
     private fun hasConcreteMerchant(bill: Bill): Boolean =
-        bill.merchant.isNotBlank() &&
-            bill.merchant != bill.payMethod &&
-            bill.merchant != "自动记账" &&
-            bill.merchant != "待 AI 精修"
+        !LocalRegexParser.isGenericPaymentTitle(bill.merchant, bill.payMethod)
 
     private fun saveImmediateAndNotify(context: Context, db: LedgerDb, bill: Bill): UpsertResult {
         val res = BillDeduplicator.upsert(db, bill)
@@ -109,38 +104,6 @@ object BillPipeline {
             UpsertAction.UNCHANGED -> Unit
         }
         return res
-    }
-
-    /**
-     * Upserts optional draft and enqueues cloud AI parsing.
-     * Returns false when the draft was already recorded as an exact duplicate.
-     */
-    private fun queueForAi(
-        context: Context,
-        db: LedgerDb,
-        rawText: String,
-        source: BillSource,
-        sourceApp: String,
-        occurredAt: Long,
-        draftBill: Bill?
-    ): Boolean {
-        val draftId = if (draftBill != null) {
-            val res = BillDeduplicator.upsert(db, draftBill.copy(isDraft = true))
-            if (res.action == UpsertAction.UNCHANGED) return false
-            res.bill.id
-        } else null
-
-        db.enqueueTask(
-            PendingTask(
-                rawText = rawText,
-                source = source,
-                sourceApp = sourceApp,
-                occurredAt = draftBill?.occurredAt ?: occurredAt,
-                draftBillId = draftId
-            )
-        )
-        AiParseWorker.enqueue(context)
-        return true
     }
 
     /**
@@ -192,11 +155,7 @@ object BillPipeline {
         val concrete = hasConcreteMerchant(bill)
         if (!concrete && !allowGenericMerchant) return false
 
-        if (concrete || settings.apiKey.isBlank()) {
-            saveImmediateAndNotify(context, db, bill)
-            return true
-        }
-        queueForAi(context, db, rawText, BillSource.ACCESSIBILITY, sourceApp, bill.occurredAt, bill)
+        saveImmediateAndNotify(context, db, bill)
         return true
     }
 
@@ -211,7 +170,7 @@ object BillPipeline {
             merchant = fgBill.merchant,
             summary = fgBill.summary.ifBlank { notifBill.summary },
             category = mergedCategory,
-            payMethod = notifBill.payMethod.ifBlank { fgBill.payMethod },
+            payMethod = BillDeduplicator.mergePayMethod(notifBill.payMethod, fgBill.payMethod),
             source = BillSource.ACCESSIBILITY,
             rawText = fgBill.rawText.ifBlank { notifBill.rawText },
             isDraft = false,
@@ -269,17 +228,13 @@ object BillPipeline {
             }
         }
 
-        if (localBill != null && (settings.apiKey.isBlank() || hasConcreteMerchant(localBill))) {
+        if (localBill != null) {
             val res = saveImmediateAndNotify(context, db, localBill)
             return when (res.action) {
                 UpsertAction.INSERTED -> "已自动记账"
                 UpsertAction.ENRICHED -> "已静默补全已有账单"
                 UpsertAction.UNCHANGED -> "检测到重复账单，已自动排重"
             }
-        }
-        if (settings.apiKey.isNotBlank()) {
-            val queued = queueForAi(context, db, rawText, BillSource.NOTIFICATION, sourceApp, occurredAt, localBill)
-            return if (queued) "已提交 AI 精析" else "检测到重复账单，已自动排重"
         }
         return "未识别到有效金额"
     }
@@ -319,31 +274,25 @@ object BillPipeline {
             return false to "商户不明确，等待截图 OCR 补全"
         }
 
-        if (concrete || settings.apiKey.isBlank()) {
-            val cleanMerchant = if (draftBill.merchant == "待 AI 精修") {
-                draftBill.payMethod.ifBlank { "截图记账" }
-            } else draftBill.merchant
-            val cleanSummary = if (draftBill.summary.startsWith("离线草稿")) fallbackSummary else draftBill.summary
-            val finalBill = draftBill.copy(
-                merchant = cleanMerchant,
-                summary = cleanSummary,
-                isDraft = false
-            )
-            val res = saveImmediateAndNotify(context, db, finalBill)
-            Log.d(
-                "SnapLedgerOCR",
-                "Image bill parsed: amount=${finalBill.amountCent} merchant=${finalBill.merchant} -> saved=${res.bill.merchant} action=${res.action} preview=[${rawText.replace('\n', ' ').take(90)}]"
-            )
-            val msg = when (res.action) {
-                UpsertAction.INSERTED -> "已通过本地 OCR 记账"
-                UpsertAction.ENRICHED -> "已静默补全已有账单"
-                UpsertAction.UNCHANGED -> "检测到同一笔账单，已自动排重"
-            }
-            return true to msg
+        val cleanMerchant = if (draftBill.merchant == "待 AI 精修") {
+            LocalRegexParser.payChannelOf(draftBill.payMethod).ifBlank { "截图记账" }
+        } else draftBill.merchant
+        val cleanSummary = if (draftBill.summary.startsWith("离线草稿")) fallbackSummary else draftBill.summary
+        val finalBill = draftBill.copy(
+            merchant = cleanMerchant,
+            summary = cleanSummary,
+            isDraft = false
+        )
+        val res = saveImmediateAndNotify(context, db, finalBill)
+        Log.d(
+            "SnapLedgerOCR",
+            "Image bill parsed: amount=${finalBill.amountCent} merchant=${finalBill.merchant} -> saved=${res.bill.merchant} action=${res.action} preview=[${rawText.replace('\n', ' ').take(90)}]"
+        )
+        val msg = when (res.action) {
+            UpsertAction.INSERTED -> "已通过本地 OCR 记账"
+            UpsertAction.ENRICHED -> "已静默补全已有账单"
+            UpsertAction.UNCHANGED -> "检测到同一笔账单，已自动排重"
         }
-
-        val queued = queueForAi(context, db, rawText, source, sourceAppHint, occurredAt, draftBill)
-        val msg = if (queued) "已提取文字并提交 AI 精析" else "检测到同一笔账单，已自动排重"
         return true to msg
     }
 

@@ -24,15 +24,19 @@ data class UpsertResult(
 )
 
 object BillDeduplicator {
-    const val DEDUP_WINDOW_MS = 120_000L
+    const val DEDUP_WINDOW_MS = 60_000L
+    const val AUTO_CROSS_SOURCE_WINDOW_MS = 20_000L
+    const val A11Y_SAME_SOURCE_WINDOW_MS = 15_000L
     const val DETAIL_ENRICH_WINDOW_MS = 180_000L
 
     /**
      * Pure merge decision:
-     * - Exact same transaction/order ID -> always deduplicate (even across days or repeat screenshots).
-     * - Screenshot / Share within ±120s of same amount & type -> deduplicate (prevents double-recording repeat screenshots).
-     * - Cross-source (Notification + Screenshot) within ±120s -> merge richer fields.
-     * - Two distinct live Notifications (>3s apart, no matching txId) -> keep both (e.g. buying two coffees back-to-back).
+     * - Exact same transaction/order ID with same bill type -> always deduplicate (even across days).
+     *   Different type (e.g. full REFUND sharing original order ID) is kept separate.
+     * - Screenshot / Share within ±60s of same amount & type -> merge unless both carry distinct concrete merchants.
+     * - Accessibility + Accessibility within ±15s -> merge when merchant matches or either side is generic.
+     * - Auto cross-source (Notification + Accessibility) within ±20s -> merge richer fields.
+     * - Two distinct live Notifications (>3s apart, no matching txId) -> keep both.
      */
     fun mergeIfDuplicate(incoming: Bill, recentCandidates: List<Bill>): Bill? {
         val incomingTxId = LocalRegexParser.extractTransactionId(incoming.rawText)
@@ -40,34 +44,52 @@ object BillDeduplicator {
         val target = recentCandidates.firstOrNull { existing ->
             val existingTxId = LocalRegexParser.extractTransactionId(existing.rawText)
             if (incomingTxId != null && existingTxId != null) {
-                return@firstOrNull incomingTxId == existingTxId
+                return@firstOrNull existing.type == incoming.type && incomingTxId == existingTxId
             }
-            if (incomingTxId != null && existing.rawText.contains(incomingTxId)) {
+            if (incomingTxId != null && existing.type == incoming.type && existing.rawText.contains(incomingTxId)) {
                 return@firstOrNull true
             }
+            val deltaMs = abs(existing.occurredAt - incoming.occurredAt)
             val eitherIsImageCapture = incoming.source == BillSource.SCREENSHOT ||
                 incoming.source == BillSource.SHARE ||
                 existing.source == BillSource.SCREENSHOT ||
                 existing.source == BillSource.SHARE
-            if (eitherIsImageCapture || existing.isDraft) {
+            if (eitherIsImageCapture) {
+                if (deltaMs > DEDUP_WINDOW_MS) return@firstOrNull false
+                if (areClearlyDifferentConcreteMerchants(existing, incoming)) return@firstOrNull false
                 return@firstOrNull true
+            }
+            if (existing.isDraft) {
+                return@firstOrNull deltaMs <= DEDUP_WINDOW_MS
             }
             if (incoming.source == BillSource.ACCESSIBILITY && existing.source == BillSource.ACCESSIBILITY) {
                 val sameOrGenericMerchant = incoming.merchant == existing.merchant ||
                     !isConcreteMerchant(incoming.merchant, incoming.payMethod) ||
                     !isConcreteMerchant(existing.merchant, existing.payMethod)
-                return@firstOrNull sameOrGenericMerchant && abs(existing.occurredAt - incoming.occurredAt) <= 25_000L
+                return@firstOrNull sameOrGenericMerchant && deltaMs <= A11Y_SAME_SOURCE_WINDOW_MS
             }
             val sameNotificationChannel = existing.source == incoming.source &&
                 existing.sourceApp == incoming.sourceApp
             if (sameNotificationChannel) {
-                abs(existing.occurredAt - incoming.occurredAt) <= 3_000L
+                deltaMs <= 3_000L
             } else {
-                true
+                deltaMs <= AUTO_CROSS_SOURCE_WINDOW_MS
             }
         } ?: return null
 
         return mergePair(target, incoming)
+    }
+
+    private fun areClearlyDifferentConcreteMerchants(first: Bill, second: Bill): Boolean {
+        if (merchantSpecificity(first.merchant, first.payMethod) < 2 ||
+            merchantSpecificity(second.merchant, second.payMethod) < 2
+        ) {
+            return false
+        }
+        val a = LocalRegexParser.stripTrailingAmountFromMerchant(first.merchant).trim()
+        val b = LocalRegexParser.stripTrailingAmountFromMerchant(second.merchant).trim()
+        if (a.isEmpty() || b.isEmpty()) return false
+        return a != b && !a.contains(b, ignoreCase = true) && !b.contains(a, ignoreCase = true)
     }
 
     private fun mergePair(target: Bill, incoming: Bill): Bill {
@@ -277,19 +299,33 @@ object BillDeduplicator {
                     isDraft = false,
                     platformTag = draft.platformTag.ifBlank { incoming.platformTag }
                 )
+                val wasDraft = draft.isDraft
                 db.updateBill(updated)
-                return UpsertResult(updated, merged = true, exactDuplicate = false, action = UpsertAction.INSERTED)
+                val action = when {
+                    wasDraft -> UpsertAction.INSERTED
+                    updated.merchant == draft.merchant &&
+                        updated.category == draft.category &&
+                        updated.payMethod == draft.payMethod &&
+                        updated.amountCent == draft.amountCent -> UpsertAction.UNCHANGED
+                    else -> UpsertAction.ENRICHED
+                }
+                return UpsertResult(updated, merged = true, exactDuplicate = action == UpsertAction.UNCHANGED, action = action)
             }
         }
 
-        // 1. Global indexed transaction ID check across all bills (catches repeat screenshots across any time span)
+        // 1. Global indexed transaction ID check across same type & amount (keeps full refunds distinct from expenses)
         val incomingTxId = LocalRegexParser.extractTransactionId(incoming.rawText)
         if (incomingTxId != null) {
-            val existingByTx = db.findByTxId(incomingTxId, amountCent = incoming.amountCent).firstOrNull()
+            val existingByTx = db.findByTxId(
+                incomingTxId,
+                amountCent = incoming.amountCent,
+                type = incoming.type
+            ).firstOrNull()
             if (existingByTx != null) {
                 val merged = mergePair(existingByTx, incoming)
                 val unchanged = merged.merchant == existingByTx.merchant &&
                     merged.category == existingByTx.category &&
+                    merged.payMethod == existingByTx.payMethod &&
                     merged.amountCent == existingByTx.amountCent &&
                     !existingByTx.isDraft
                 db.updateBill(merged)
@@ -315,6 +351,7 @@ object BillDeduplicator {
             val unchanged = existing != null &&
                 merged.merchant == existing.merchant &&
                 merged.category == existing.category &&
+                merged.payMethod == existing.payMethod &&
                 !existing.isDraft
             db.updateBill(merged)
             UpsertResult(
@@ -329,7 +366,7 @@ object BillDeduplicator {
         }
     }
 
-    private fun mergePayMethod(first: String, second: String): String {
+    internal fun mergePayMethod(first: String, second: String): String {
         val a = first.trim()
         val b = second.trim()
         if (a.isEmpty() || a == "银行卡/其他") return b

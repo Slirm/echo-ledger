@@ -28,10 +28,18 @@ object LiveScreenBillParser {
     )
     private val dedicatedPaymentResultWindowClasses = listOf(
         "WalletOrderInfoNewUI", "WalletOrderInfoUI",
+        "RemittanceBusiResultUI",
         "RemittanceResultNewUI", "RemittanceResultUI", "RemittanceDetailUI",
         "LuckyMoneyDetailUI", "LuckyMoneyNewDetailUI", "LuckyMoneyBeforeDetailUI",
         "PayResultActivity", "ResultPageActivity"
     )
+    private val wechatOcrBlockedWindowClasses = listOf(
+        "WalletPayUI", "PayUI", "CashierActivity", "WcPayCashier",
+        "RemittanceUI", "RemittanceBusiUI",
+        "WalletOfflineCoinPurseUI", "WalletOfflineEntranceUI",
+        "MallIndexUI", "WalletIndexUI", "WalletBalanceManagerUI", "WalletLqtDetailUI"
+    )
+    private val obfuscatedDialogSimpleNameRegex = Regex("""^[a-z]{1,2}\d*$""")
     private val nonPaymentWindowClasses = listOf(
         "LauncherUI", "ChattingMainUI", "ChattingUI", "BaseScanUI", "ImagePreviewUI", "LocalMediaPickerUI"
     )
@@ -56,10 +64,59 @@ object LiveScreenBillParser {
         "服务保障", "运费险", "打包费", "配送费", "准时宝", "放心吃"
     )
     private val homeScreenMarkers = listOf(
-        "扫一扫", "收付款", "卡包", "蚂蚁保", "市民中心", "理财",
-        "闪购", "秒杀", "常用", "发现", "视频号", "淘票票", "菜鸟", "基金"
+        "扫一扫", "收付款", "卡包", "市民中心", "视频号", "淘票票", "菜鸟", "发现"
+    )
+    private val alipayBottomNavSiblingTabs = setOf(
+        "理财", "首页", "消息", "视频", "生活", "AI", "新动态"
+    )
+    private val wechatBottomNavSiblingTabs = setOf(
+        "微信", "通讯录", "发现"
+    )
+    private val payMethodRowLabelRegex = Regex("""^(?:交易方式|付款方式|支付方式)\s*[:：]?\s*(.*)$""")
+    private val billDetailPageGuardMarkers = listOf(
+        "账单详情", "交易详情", "交易单号", "商户单号", "转账单号", "商家订单号",
+        "商品说明", "收款方全称", "商户全称", "支付时间", "创建时间", "收款时间", "到账时间"
     )
     private val historicalRelativeTimeRegex = Regex("""\d+\s*(?:分钟前|小时前|天前)""")
+    // 支付宝付款成功页底部的营销卡片区（蚂蚁保、淘宝闪购、借钱等广告），会误触首页/借贷排除词
+    private val resultPagePromoSectionHeaders = setOf("支付有礼", "付款有礼", "支付成功有礼")
+
+    data class ScreenTextItem(
+        val text: String,
+        val top: Int,
+        val bottom: Int,
+        val left: Int
+    ) {
+        val centerY: Int get() = (top + bottom) / 2
+    }
+
+    /**
+     * Detects a top-level bottom tab bar (Alipay "我的" + sibling tab, or WeChat "我" + ≥2 sibling tabs)
+     * strictly within the bottom ~14% of the screen, so level-1 home/tab screens never look like payment pages.
+     */
+    fun hasBottomPrimaryNavBar(
+        sourceApp: String,
+        items: List<ScreenTextItem>,
+        screenHeight: Int = 0
+    ): Boolean {
+        if (items.isEmpty()) return false
+        val refBottom = if (screenHeight > 0) screenHeight else items.maxOfOrNull { it.bottom } ?: 0
+        if (refBottom <= 0) return false
+        val minY = refBottom * 0.86f
+        val bottomTokens = items
+            .filter { it.centerY >= minY }
+            .map { it.text.trim() }
+            .filter { it.isNotEmpty() && it.length <= 6 }
+            .toSet()
+        if (bottomTokens.isEmpty()) return false
+        return when (sourceApp) {
+            "com.eg.android.AlipayGphone" ->
+                "我的" in bottomTokens && bottomTokens.any { it in alipayBottomNavSiblingTabs }
+            "com.tencent.mm" ->
+                "我" in bottomTokens && bottomTokens.count { it in wechatBottomNavSiblingTabs } >= 2
+            else -> false
+        }
+    }
     private val prefixedCompletionHeadlines = setOf(
         "微信支付成功", "支付宝付款成功", "支付宝支付成功", "美团支付成功", "云闪付支付成功"
     )
@@ -74,6 +131,80 @@ object LiveScreenBillParser {
         "交易单号", "商户单号", "转账单号", "付款单号", "商家订单号", "交易订单号", "订单号"
     )
     private val wechatRedPacketSenderRegex = Regex("""([^\s\n]{1,18}?)的红包""")
+
+    /**
+     * Strips SnapLedger's own banner lines, then keeps only the stable header of payment result pages:
+     * cuts Alipay's promo section ("支付有礼" …) and, on non-detail payment completion screens,
+     * stops right after the "交易方式 / 付款方式 / 支付方式" row (and its next-line value when split).
+     */
+    private fun cleanScreen(text: String): String {
+        val stripped = LocalRegexParser.stripSelfBannerLines(text)
+        val lines = stripped.lines()
+        val isBillDetail = billDetailPageGuardMarkers.any { stripped.contains(it) }
+        val promoIdx = lines.indexOfFirst { it.trim() in resultPagePromoSectionHeaders }
+        val headlineIdx = lines.indexOfFirst { isStandaloneCompletionHeadlineLine(it) }
+        if (headlineIdx < 0) {
+            return if (promoIdx > 0 && lines.subList(0, promoIdx).any { isStandaloneCompletionHeadlineLine(it) }) {
+                lines.subList(0, promoIdx).joinToString("\n")
+            } else {
+                stripped
+            }
+        }
+
+        var cutExclusive = if (promoIdx > headlineIdx) promoIdx else lines.size
+        if (!isBillDetail) {
+            var seenAmount = LocalRegexParser.extractAmountCent(lines[headlineIdx]) != null
+            for (i in (headlineIdx + 1) until cutExclusive) {
+                val t = lines[i].trim()
+                if (t.isEmpty()) continue
+                if (!seenAmount &&
+                    (LocalRegexParser.standaloneAmountLineRegex.matches(t) ||
+                        ((t.startsWith("¥") || t.startsWith("￥")) &&
+                            LocalRegexParser.discountNoiseWords.none { t.contains(it) } &&
+                            LocalRegexParser.extractAmountCent(t) != null))
+                ) {
+                    seenAmount = true
+                    continue
+                }
+                val match = payMethodRowLabelRegex.matchEntire(t)
+                if (match != null && seenAmount) {
+                    val hasSameLineValue = match.groupValues[1].trim().isNotEmpty()
+                    val endIdx = if (hasSameLineValue) {
+                        i + 1
+                    } else {
+                        val nextNonEmpty = ((i + 1) until cutExclusive).firstOrNull { lines[it].trim().isNotEmpty() }
+                        if (nextNonEmpty != null) nextNonEmpty + 1 else i + 1
+                    }
+                    cutExclusive = minOf(cutExclusive, endIdx)
+                    break
+                }
+            }
+        }
+        return if (cutExclusive < lines.size) lines.subList(0, cutExclusive).joinToString("\n") else stripped
+    }
+
+    private fun isStandaloneCompletionHeadlineLine(raw: String): Boolean {
+        val normalized = raw.trim()
+            .trimStart('✓', '✔', '√', '●', '•', '·', '○', '◎', '★', '☆', 'O', '0', 'Q', '@', 'V', 'v', ' ')
+        if (normalized.isEmpty() || normalized.length > 18) return false
+        if (historicalRelativeTimeRegex.containsMatchIn(normalized)) return false
+        return normalized in prefixedCompletionHeadlines ||
+            liveResultStrongPhrases.any { phrase ->
+                normalized == phrase || normalized.startsWith(phrase)
+            }
+    }
+
+    /**
+     * Strong Alipay payment result screen containing both a standalone completion headline,
+     * a valid amount, and a labeled "交易方式 / 付款方式 / 支付方式" row — safe to recognize even
+     * if checkout took longer than 45s or bypassed a known cashier class (once bottom nav bar is absent).
+     */
+    fun isStrongAlipayStandaloneResult(text: String): Boolean {
+        val cleaned = cleanScreen(text).trim()
+        if (!isLivePaymentResultScreen(cleaned)) return false
+        if (!cleaned.lineSequence().any { isStandaloneCompletionHeadlineLine(it) }) return false
+        return cleaned.lineSequence().any { payMethodRowLabelRegex.matches(it.trim()) }
+    }
 
     fun hasCashierTriggerHint(text: String, windowClass: String = ""): Boolean {
         if (windowClass.isNotBlank() && cashierWindowClasses.any { windowClass.contains(it, ignoreCase = true) }) {
@@ -102,11 +233,50 @@ object LiveScreenBillParser {
             wechatReceivedResultWindowClasses.any { windowClass.contains(it, ignoreCase = true) }
 
     /**
+     * Blocks automatic WeChat OCR on cashiers, password/loading dialogs, QR payment-code pages,
+     * wallet home screens, and non-payment windows so takeScreenshot's 1s system cooldown is
+     * preserved exclusively for the actual payment completion screen.
+     */
+    fun isWechatOcrBlockedWindow(windowClass: String): Boolean {
+        if (windowClass.isBlank()) return false
+        if (isDedicatedPaymentResultWindow(windowClass)) return false
+        if (isNonPaymentWindow(windowClass)) return true
+        if (wechatOcrBlockedWindowClasses.any { windowClass.contains(it, ignoreCase = true) }) return true
+        if (windowClass.contains("Dialog", ignoreCase = true) ||
+            windowClass.contains(".dialog.", ignoreCase = true)
+        ) {
+            return true
+        }
+        val simple = windowClass.substringAfterLast('.')
+        return obfuscatedDialogSimpleNameRegex.matches(simple)
+    }
+
+    /**
+     * Received transfers, red packets, and dedicated remittance result pages do not show
+     * WeChat Pay's green "支付成功" badge, so they skip the upper-header badge crop directly.
+     */
+    fun isWechatNotificationlessOnlyWindow(windowClass: String): Boolean =
+        isWechatReceivedResultWindow(windowClass) ||
+            windowClass.contains("RemittanceResult", ignoreCase = true)
+
+    /**
+     * Restricts full-screen fallback OCR strictly to notification-less WeChat flows
+     * (received transfers / red packets, or outgoing transfers armed from RemittanceUI).
+     * Standard payment result pages never burn inference time on full-screen fallback OCR.
+     */
+    fun allowWechatNotificationlessFallback(
+        windowClass: String,
+        remittanceTransferArmed: Boolean
+    ): Boolean =
+        isWechatReceivedResultWindow(windowClass) ||
+            (remittanceTransferArmed && isWechatTransferResultWindow(windowClass))
+
+    /**
      * Restricts automatic background OCR strictly to WeChat notification-less flows
      * (outgoing P2P transfer, incoming transfer receipt, incoming red packet).
      */
     fun isWechatNotificationlessScreen(text: String): Boolean {
-        val cleaned = LocalRegexParser.stripSelfBannerLines(text).trim()
+        val cleaned = cleanScreen(text).trim()
         if (cleaned.length < 4) return false
         if (isExcludedNonPaymentScreen(cleaned)) return false
         val hasSignal = LocalRegexParser.wechatP2pTransferRegex.containsMatchIn(cleaned) ||
@@ -133,20 +303,11 @@ object LiveScreenBillParser {
         return false
     }
 
-    private fun hasStandaloneCompletionHeadline(cleaned: String): Boolean {
-        return cleaned.lineSequence().any { raw ->
-            val normalized = raw.trim().trimStart('✓', '✔', '√', '●', '•', '·', '○', '◎', '★', '☆', ' ')
-            if (normalized.isEmpty() || normalized.length > 18) return@any false
-            if (historicalRelativeTimeRegex.containsMatchIn(normalized)) return@any false
-            normalized in prefixedCompletionHeadlines ||
-                liveResultStrongPhrases.any { phrase ->
-                    normalized == phrase || normalized.startsWith(phrase)
-                }
-        }
-    }
+    private fun hasStandaloneCompletionHeadline(cleaned: String): Boolean =
+        cleaned.lineSequence().any { isStandaloneCompletionHeadlineLine(it) }
 
     fun hasPaymentCompletionHint(text: String, windowClass: String = ""): Boolean {
-        val cleaned = LocalRegexParser.stripSelfBannerLines(text).trim()
+        val cleaned = cleanScreen(text).trim()
         if (cleaned.isNotBlank() && isExcludedNonPaymentScreen(cleaned)) return false
         if (windowClass.contains("WalletOrderInfo", ignoreCase = true) ||
             windowClass.contains("RemittanceDetailUI", ignoreCase = true) ||
@@ -163,7 +324,7 @@ object LiveScreenBillParser {
     }
 
     fun isLivePaymentResultScreen(text: String): Boolean {
-        val cleaned = LocalRegexParser.stripSelfBannerLines(text).trim()
+        val cleaned = cleanScreen(text).trim()
         if (cleaned.length < 4) return false
         if (isExcludedNonPaymentScreen(cleaned)) return false
         val hasCompletionSignal = hasStandaloneCompletionHeadline(cleaned) ||
@@ -186,7 +347,7 @@ object LiveScreenBillParser {
      * Callers must gate this on active payment context (cashier armed or payment result window).
      */
     fun isMaskedPayeeCompletionScreen(text: String): Boolean {
-        val cleaned = LocalRegexParser.stripSelfBannerLines(text).trim()
+        val cleaned = cleanScreen(text).trim()
         if (cleaned.length < 6) return false
         if (cashierTriggerKeywords.any { cleaned.contains(it) }) return false
         if (maskedPayeeNonPaymentMarkers.any { cleaned.contains(it) }) return false
@@ -203,7 +364,7 @@ object LiveScreenBillParser {
      * status-bar clock ticks, battery percentage changes, or rotating footer ads.
      */
     fun extractLiveSignatureKey(text: String, sourceApp: String): String {
-        val cleaned = LocalRegexParser.stripSelfBannerLines(text)
+        val cleaned = cleanScreen(text)
         val amount = LocalRegexParser.extractAmountCent(cleaned) ?: 0L
         val txId = LocalRegexParser.extractTransactionId(cleaned).orEmpty()
         if (txId.isNotEmpty()) return "$sourceApp|$amount|tx:$txId"
@@ -226,7 +387,7 @@ object LiveScreenBillParser {
      * history lists like 全部账单).
      */
     fun isSingleBillDetailScreen(text: String): Boolean {
-        val cleaned = LocalRegexParser.stripSelfBannerLines(text).trim()
+        val cleaned = cleanScreen(text).trim()
         if (cleaned.length < 12) return false
         val anchorHits = singleBillDetailAnchors.count { cleaned.contains(it) }
         if (anchorHits < 2) return false
@@ -243,7 +404,7 @@ object LiveScreenBillParser {
         occurredAt: Long,
         ruleLookup: (String) -> String?
     ): Bill? {
-        val cleanedText = LocalRegexParser.stripSelfBannerLines(text)
+        val cleanedText = cleanScreen(text)
         if (!isSingleBillDetailScreen(cleanedText)) return null
         val draft = LocalRegexParser.parseFallbackDraft(
             text = cleanedText,
@@ -253,7 +414,7 @@ object LiveScreenBillParser {
             ruleLookup = ruleLookup
         ) ?: return null
         val cleanMerchant = if (draft.merchant == "待 AI 精修") {
-            draft.payMethod.ifBlank { "自动记账" }
+            LocalRegexParser.payChannelOf(draft.payMethod).ifBlank { "自动记账" }
         } else draft.merchant
         val cleanSummary = if (draft.summary.startsWith("离线草稿")) "账单详情自动识别" else draft.summary
         return draft.copy(
@@ -272,7 +433,7 @@ object LiveScreenBillParser {
         occurredAt: Long,
         ruleLookup: (String) -> String?
     ): Bill? {
-        val cleaned = LocalRegexParser.stripSelfBannerLines(text).trim()
+        val cleaned = cleanScreen(text).trim()
         if (cleaned.length < 4) return null
 
         val live = parseLiveScreenBill(
@@ -324,7 +485,7 @@ object LiveScreenBillParser {
         ruleLookup: (String) -> String?,
         allowMaskedCompletion: Boolean = false
     ): Bill? {
-        val cleanedText = LocalRegexParser.stripSelfBannerLines(text)
+        val cleanedText = cleanScreen(text)
         val validScreen = isLivePaymentResultScreen(cleanedText) ||
             (allowMaskedCompletion && isMaskedPayeeCompletionScreen(cleanedText))
         if (!validScreen) return null
@@ -350,7 +511,7 @@ object LiveScreenBillParser {
             isReceivedIncome && LocalRegexParser.wechatReceivedTransferRegex.containsMatchIn(cleanedText) -> "微信转账收款"
             else -> extractLiveResultMerchant(cleanedText, sourceApp)
                 ?: LocalRegexParser.extractMerchant(cleanedText, sourceApp, fromScreenshot = true)
-                ?: payMethod.ifEmpty { "自动记账" }
+                ?: LocalRegexParser.payChannelOf(payMethod).ifEmpty { "自动记账" }
         }
         val resolution = LocalRegexParser.resolvePlatformMerchant(rawMerchant, productSummary, cleanedText, sourceApp)
         val merchant = resolution.merchant
@@ -396,7 +557,8 @@ object LiveScreenBillParser {
 
         // 2. Line immediately after "支付成功" / "付款成功" (WeChat standard live success layout)
         val successIdx = lines.indexOfFirst { line ->
-            liveResultStrongPhrases.any { phrase -> line == phrase || line.startsWith("$phrase ") }
+            val stripped = line.trimStart('✓', '✔', '√', '●', '•', '·', '○', '◎', 'O', '0', 'Q', '@', 'V', 'v', ' ')
+            liveResultStrongPhrases.any { phrase -> stripped == phrase || stripped.startsWith("$phrase ") }
         }
         if (successIdx >= 0 && successIdx + 1 < lines.size) {
             val afterSuccess = lines[successIdx + 1]
@@ -406,9 +568,15 @@ object LiveScreenBillParser {
         }
 
         // 3. Line immediately above or below the main amount line (WeChat mini-program Desc layout & Alipay new layout)
-        val amtIdx = lines.indexOfFirst { line ->
+        var amtIdx = lines.indexOfFirst { line ->
             LocalRegexParser.standaloneAmountLineRegex.matches(line) ||
                 ((line.startsWith("¥") || line.startsWith("￥")) && LocalRegexParser.discountNoiseWords.none { line.contains(it) })
+        }
+        // Split "¥" + "15.00" nodes: anchor on the number line so the row below it is checked
+        if (amtIdx >= 0 && (lines[amtIdx] == "¥" || lines[amtIdx] == "￥") &&
+            amtIdx + 1 < lines.size && LocalRegexParser.standaloneAmountLineRegex.matches(lines[amtIdx + 1])
+        ) {
+            amtIdx++
         }
         if (amtIdx >= 0) {
             val aboveIdx = if (amtIdx - 1 >= 0 && (lines[amtIdx - 1] == "¥" || lines[amtIdx - 1] == "￥")) {

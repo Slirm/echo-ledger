@@ -9,20 +9,33 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -52,16 +65,23 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.example.snapledger.collector.KeepAliveService
 import com.example.snapledger.collector.PaymentAccessibilityService
 import com.example.snapledger.data.Bill
@@ -107,6 +127,12 @@ class MainActivity : ComponentActivity() {
                 val settings by SnapLedgerApp.settings.settingsFlow.collectAsState()
 
                 var tab by rememberSaveable { mutableIntStateOf(0) }
+                var visitedTabs by remember { mutableStateOf(setOf(0)) }
+                LaunchedEffect(tab) {
+                    if (tab !in visitedTabs) {
+                        visitedTabs = visitedTabs + tab
+                    }
+                }
                 var selectedMonth by remember { mutableStateOf(YearMonth.now()) }
                 var editingBill by remember { mutableStateOf<Bill?>(null) }
                 var showAddDialog by remember { mutableStateOf(false) }
@@ -144,7 +170,15 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val backdropLayer = rememberGraphicsLayer()
-                var rootOffset by remember { mutableStateOf(Offset.Zero) }
+                val rootOffsetState = remember { mutableStateOf(Offset.Zero) }
+                val shouldRecordBackdrop = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    !showSearchScreen &&
+                    !showRecurringScreen &&
+                    !showCategoriesScreen &&
+                    !showMerchantRulesScreen &&
+                    !showAutoIgnoreScreen &&
+                    !showAddDialog &&
+                    editingBill == null
 
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
@@ -154,44 +188,55 @@ class MainActivity : ComponentActivity() {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .onGloballyPositioned { rootOffset = it.positionInWindow() }
+                                .onGloballyPositioned { rootOffsetState.value = it.positionInWindow() }
                                 .drawWithContent {
-                                    backdropLayer.record {
-                                        this@drawWithContent.drawContent()
+                                    if (shouldRecordBackdrop) {
+                                        backdropLayer.record {
+                                            this@drawWithContent.drawContent()
+                                        }
+                                        drawLayer(backdropLayer)
+                                    } else {
+                                        drawContent()
                                     }
-                                    drawLayer(backdropLayer)
                                 }
                         ) {
                             EmeraldBackdrop {
-                                when (tab) {
-                                    0 -> BillsScreen(
-                                        bills = bills,
-                                        monthlyBudgetCent = settings.monthlyBudgetCent,
-                                        pendingCount = pendingCount,
-                                        onClickBudget = { showBudgetDialog = true },
-                                        onOpenSearch = { showSearchScreen = true },
-                                        onEditBill = { editingBill = it },
-                                        onDeleteBill = { SnapLedgerApp.db.deleteBill(it) },
-                                        contentPadding = innerPadding
-                                    )
-                                    1 -> StatsScreen(
-                                        bills = bills,
-                                        selectedMonth = selectedMonth,
-                                        onChangeMonth = { selectedMonth = it },
-                                        onEditBill = { editingBill = it },
-                                        contentPadding = innerPadding
-                                    )
-                                    else -> SettingsScreen(
-                                        settings = settings,
-                                        merchantRuleCount = merchantRules.size,
-                                        onSaveSettings = SnapLedgerApp.settings::save,
-                                        onOpenBudgetDialog = { showBudgetDialog = true },
-                                        onOpenCategoriesScreen = { showCategoriesScreen = true },
-                                        onOpenRecurringScreen = { showRecurringScreen = true },
-                                        onOpenMerchantRulesScreen = { showMerchantRulesScreen = true },
-                                        onOpenAutoIgnoreScreen = { showAutoIgnoreScreen = true },
-                                        contentPadding = innerPadding
-                                    )
+                                // Keep visited tabs alive in composition; unplaced inactive tabs skip draw & hit-test.
+                                Box(modifier = Modifier.fillMaxSize()) {
+                                    KeepAliveTabSlot(active = tab == 0, initialized = 0 in visitedTabs) {
+                                        BillsScreen(
+                                            bills = bills,
+                                            monthlyBudgetCent = settings.monthlyBudgetCent,
+                                            pendingCount = pendingCount,
+                                            onClickBudget = { showBudgetDialog = true },
+                                            onOpenSearch = { showSearchScreen = true },
+                                            onEditBill = { editingBill = it },
+                                            onDeleteBill = { SnapLedgerApp.db.deleteBill(it) },
+                                            contentPadding = innerPadding
+                                        )
+                                    }
+                                    KeepAliveTabSlot(active = tab == 1, initialized = 1 in visitedTabs) {
+                                        StatsScreen(
+                                            bills = bills,
+                                            selectedMonth = selectedMonth,
+                                            onChangeMonth = { selectedMonth = it },
+                                            onEditBill = { editingBill = it },
+                                            contentPadding = innerPadding
+                                        )
+                                    }
+                                    KeepAliveTabSlot(active = tab == 2, initialized = 2 in visitedTabs) {
+                                        SettingsScreen(
+                                            settings = settings,
+                                            merchantRuleCount = merchantRules.size,
+                                            onSaveSettings = SnapLedgerApp.settings::save,
+                                            onOpenBudgetDialog = { showBudgetDialog = true },
+                                            onOpenCategoriesScreen = { showCategoriesScreen = true },
+                                            onOpenRecurringScreen = { showRecurringScreen = true },
+                                            onOpenMerchantRulesScreen = { showMerchantRulesScreen = true },
+                                            onOpenAutoIgnoreScreen = { showAutoIgnoreScreen = true },
+                                            contentPadding = innerPadding
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -201,7 +246,7 @@ class MainActivity : ComponentActivity() {
                             onSelectTab = { tab = it },
                             onAddClick = { showAddDialog = true },
                             backdropLayer = backdropLayer,
-                            rootOffset = rootOffset,
+                            rootOffsetProvider = { rootOffsetState.value },
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .navigationBarsPadding()
@@ -385,12 +430,12 @@ private fun DualPillBottomBar(
     onSelectTab: (Int) -> Unit,
     onAddClick: () -> Unit,
     backdropLayer: GraphicsLayer,
-    rootOffset: Offset,
+    rootOffsetProvider: () -> Offset,
     modifier: Modifier = Modifier
 ) {
     val barHeight = 58.dp
     val navShape = RoundedCornerShape(30.dp)
-    var pillOffset by remember { mutableStateOf(Offset.Zero) }
+    val pillOffsetState = remember { mutableStateOf(Offset.Zero) }
     val supportsBackdropBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
     Row(
@@ -410,7 +455,7 @@ private fun DualPillBottomBar(
                     spotColor = EmeraldTokens.GlassShadow
                 )
                 .clip(navShape)
-                .onGloballyPositioned { pillOffset = it.positionInWindow() }
+                .onGloballyPositioned { pillOffsetState.value = it.positionInWindow() }
         ) {
             if (supportsBackdropBlur) {
                 Box(
@@ -418,6 +463,8 @@ private fun DualPillBottomBar(
                         .matchParentSize()
                         .blur(14.dp, edgeTreatment = BlurredEdgeTreatment.Unbounded)
                         .drawBehind {
+                            val rootOffset = rootOffsetProvider()
+                            val pillOffset = pillOffsetState.value
                             translate(
                                 left = rootOffset.x - pillOffset.x,
                                 top = rootOffset.y - pillOffset.y
@@ -437,25 +484,69 @@ private fun DualPillBottomBar(
                         navShape
                     )
             )
-            Row(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 6.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 6.dp, vertical = 5.dp)
             ) {
-                NavPillItem("账单", AppIcons.ReceiptLong, currentTab == 0, { onSelectTab(0) }, Modifier.weight(1f))
-                NavPillItem("统计", AppIcons.PieChart, currentTab == 1, { onSelectTab(1) }, Modifier.weight(1f))
-                NavPillItem("我的", AppIcons.PersonOutline, currentTab == 2, { onSelectTab(2) }, Modifier.weight(1f))
+                val tabWidth = maxWidth / 3
+                val tabWidthPx = with(LocalDensity.current) { tabWidth.toPx() }
+                val indicatorProgressState = animateFloatAsState(
+                    targetValue = currentTab.coerceIn(0, 2).toFloat(),
+                    animationSpec = spring(
+                        dampingRatio = 0.82f,
+                        stiffness = 780f
+                    ),
+                    label = "nav_pill_indicator_x"
+                )
+                // Sliding dark charcoal ellipse indicator behind the active tab (zero-recomposition layout offset)
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset((tabWidthPx * indicatorProgressState.value).roundToInt(), 0) }
+                        .width(tabWidth)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(EmeraldTokens.CharcoalTop)
+                )
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    NavPillItem("账单", AppIcons.ReceiptLong, currentTab == 0, { onSelectTab(0) }, Modifier.weight(1f))
+                    NavPillItem("统计", AppIcons.PieChart, currentTab == 1, { onSelectTab(1) }, Modifier.weight(1f))
+                    NavPillItem("我的", AppIcons.PersonOutline, currentTab == 2, { onSelectTab(2) }, Modifier.weight(1f))
+                }
             }
         }
 
         // Right standalone floating matte charcoal circular pill: +
+        val addInteractionSource = remember { MutableInteractionSource() }
+        val isAddPressed by addInteractionSource.collectIsPressedAsState()
+        val addScale by animateFloatAsState(
+            targetValue = if (isAddPressed) 0.86f else 1f,
+            animationSpec = if (isAddPressed) {
+                spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessHigh
+                )
+            } else {
+                spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMedium
+                )
+            },
+            label = "add_fab_scale"
+        )
         Box(
             modifier = Modifier
                 .size(barHeight)
+                .graphicsLayer {
+                    scaleX = addScale
+                    scaleY = addScale
+                }
                 .shadow(
-                    elevation = 20.dp,
+                    elevation = if (isAddPressed) 10.dp else 20.dp,
                     shape = CircleShape,
                     ambientColor = EmeraldTokens.HeroShadow,
                     spotColor = EmeraldTokens.HeroShadow
@@ -467,7 +558,11 @@ private fun DualPillBottomBar(
                     Brush.linearGradient(listOf(Color(0x40FFFFFF), Color(0x08FFFFFF))),
                     CircleShape
                 )
-                .clickable(onClick = onAddClick),
+                .clickable(
+                    interactionSource = addInteractionSource,
+                    indication = LocalIndication.current,
+                    onClick = onAddClick
+                ),
             contentAlignment = Alignment.Center
         ) {
             Icon(
@@ -481,6 +576,33 @@ private fun DualPillBottomBar(
 }
 
 @Composable
+private fun KeepAliveTabSlot(
+    active: Boolean,
+    initialized: Boolean,
+    content: @Composable () -> Unit
+) {
+    if (!initialized && !active) return
+    val alphaState = animateFloatAsState(
+        targetValue = if (active) 1f else 0f,
+        animationSpec = tween(durationMillis = 100, easing = FastOutSlowInEasing),
+        label = "tab_fade"
+    )
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                layout(placeable.width, placeable.height) {
+                    if (active) placeable.place(0, 0)
+                }
+            }
+            .graphicsLayer { alpha = alphaState.value }
+    ) {
+        content()
+    }
+}
+
+@Composable
 private fun NavPillItem(
     label: String,
     icon: ImageVector,
@@ -489,26 +611,52 @@ private fun NavPillItem(
     modifier: Modifier = Modifier
 ) {
     val pillShape = RoundedCornerShape(24.dp)
+    val haptic = LocalHapticFeedback.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.92f else 1f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessHigh),
+        label = "nav_pill_press_scale"
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (selected) Color.White else EmeraldTokens.TextSecondary,
+        animationSpec = tween(100, easing = FastOutSlowInEasing),
+        label = "nav_pill_content_color"
+    )
     Column(
         modifier = modifier
+            .fillMaxHeight()
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .clip(pillShape)
-            .background(if (selected) EmeraldTokens.CharcoalTop else Color.Transparent)
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = {
+                    if (!selected) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                    onClick()
+                }
+            )
             .padding(vertical = 5.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(1.dp)
+        verticalArrangement = Arrangement.Center
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
-            tint = if (selected) Color.White else EmeraldTokens.TextSecondary,
+            tint = contentColor,
             modifier = Modifier.size(19.dp)
         )
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-            color = if (selected) Color.White else EmeraldTokens.TextSecondary
+            color = contentColor
         )
     }
 }
